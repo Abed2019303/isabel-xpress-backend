@@ -12,8 +12,8 @@ app.set('trust proxy', 1);
 app.disable('x-powered-by');
 app.use(express.urlencoded({ extended: true, limit: '20kb' }));
 const smallJson = express.json({ limit: '20kb' });
-const photoJson = express.json({ limit: '900kb' });   // only the driver's pictures (registration and profile) may be larger
-const PICTURE_PATHS = new Set(['/driver/profile', '/driver-register']);
+const photoJson = express.json({ limit: '900kb' });   // only the pictures (driver registration and profile, passenger ID) may be larger
+const PICTURE_PATHS = new Set(['/driver/profile', '/driver-register', '/passenger/profile']);
 app.use((req, res, next) => (PICTURE_PATHS.has(req.path) ? photoJson : smallJson)(req, res, next));
 
 app.use((req, res, next) => {
@@ -234,14 +234,146 @@ function requireAdmin(req, res, next) {
 }
 
 // ---------------------------------------------------------------------------
-// Fare (the server is the only place that decides the price)
+// Settings and fare (the server is the only place that decides the price)
 // ---------------------------------------------------------------------------
-// The three numbers behind every fare. computeFare and the Help chatbot both read them from here.
+// The built-in numbers. They are used until the administrator saves other ones in the Fare matrix tab of the admin page
+// (kept in the app_settings table, supabase_batch9.sql). The Help chatbot reads the numbers from the same place.
 const FARE_BASE = 15.0;       // pesos for the first kilometre
 const FARE_PER_KM = 8.0;      // pesos for each kilometre after the first
-const FARE_DISCOUNT = 0.2;    // 20% off for students, senior citizens and PWDs
+const FARE_DISCOUNT = 0.2;    // 20% off for students, senior citizens and PWDs (set by law, so the administrator cannot change it)
+const SCHEMA_MESSAGE_9 = 'The server database needs its latest update (supabase_batch9.sql). Please tell the administrator.';
 
-function computeFare(origin, destination, discounted) {
+// Every setting the administrator can change, with the range that is accepted
+const SETTING_RULES = {
+    fare_base:           { type: 'number',  min: 0,   max: 500,  fallback: FARE_BASE,    label: 'Base fare' },
+    fare_per_km:         { type: 'number',  min: 0,   max: 200,  fallback: FARE_PER_KM,  label: 'Fare for each extra kilometre' },
+    fare_minimum:        { type: 'number',  min: 0,   max: 1000, fallback: 0,            label: 'Minimum fare' },
+    fare_fuel_percent:   { type: 'number',  min: -50, max: 200,  fallback: 0,            label: 'Fuel adjustment' },
+    fare_round:          { type: 'boolean',                       fallback: false,        label: 'Round fares up' },
+    fare_note:           { type: 'text',    max: 120,             fallback: '',           label: 'Fuel note' },
+    require_id_approval: { type: 'boolean',                       fallback: true,         label: 'Check passenger IDs before booking' },
+    suspension_days:     { type: 'int',     min: 0,   max: 365,  fallback: 3,            label: 'Days of suspension' }
+};
+
+// Reads one stored or sent value. Returns undefined when it is not valid for this setting.
+function parseSetting(key, raw) {
+    const rule = SETTING_RULES[key];
+    if (!rule || raw === null || raw === undefined) return undefined;
+    if (rule.type === 'boolean') {
+        if (raw === true || raw === 'true') return true;
+        if (raw === false || raw === 'false') return false;
+        return undefined;
+    }
+    if (rule.type === 'text') {
+        const t = String(raw).replace(/\s+/g, ' ').trim();
+        return t.length <= rule.max ? t : undefined;
+    }
+    if (typeof raw === 'boolean' || (typeof raw === 'string' && raw.trim() === '')) return undefined;   // Number('') and Number(true) are not numbers here
+    const n = Number(raw);
+    if (!Number.isFinite(n) || n < rule.min || n > rule.max) return undefined;
+    if (rule.type === 'int') return Number.isInteger(n) ? n : undefined;
+    return Math.round(n * 100) / 100;
+}
+
+function settingProblem(key) {
+    const rule = SETTING_RULES[key];
+    if (rule.type === 'boolean') return rule.label + ': choose yes or no.';
+    if (rule.type === 'text') return rule.label + ' can be ' + rule.max + ' characters at most.';
+    return rule.label + ' must be ' + (rule.type === 'int' ? 'a whole number' : 'a number') + ' from ' + rule.min + ' to ' + rule.max + '.';
+}
+
+const settingDefaults = () => Object.fromEntries(Object.entries(SETTING_RULES).map(([key, rule]) => [key, rule.fallback]));
+
+// The settings are read from the database at most every 30 seconds. Saving them clears the kept copy, so a change
+// reaches every new fare at once. When the table does not exist yet (the SQL update was not run) the built-in numbers are used.
+const SETTINGS_TTL_MS = 30 * 1000;
+let settingsCache = null;       // { values, ready, missing, until }
+
+async function loadSettings(force) {
+    const now = Date.now();
+    if (!force && settingsCache && settingsCache.until > now) return settingsCache;
+
+    const { data, error } = await supabase.from('app_settings').select('key, value');
+    if (error) {
+        const missing = isMissingSchema(error);
+        if (!missing) console.error('SETTINGS LOAD ERROR:', error.message);
+        // A short database problem keeps the numbers that were loaded before, so a fare never jumps back to the built-in ones
+        if (!missing && settingsCache && settingsCache.ready) { settingsCache.until = now + 10 * 1000; return settingsCache; }
+        settingsCache = { values: settingDefaults(), ready: false, missing, until: now + (missing ? 60 * 1000 : 3 * 1000) };
+        return settingsCache;
+    }
+
+    const values = settingDefaults();
+    for (const row of data || []) {
+        const v = parseSetting(row.key, row.value);
+        if (v !== undefined) values[row.key] = v;
+    }
+    settingsCache = { values, ready: true, missing: false, until: now + SETTINGS_TTL_MS };
+    return settingsCache;
+}
+
+// changes: { setting: value }. Returns { error } (a message for the administrator) or { before, after, changed }.
+async function saveSettings(changes) {
+    const clean = {};
+    for (const [key, raw] of Object.entries(changes || {})) {
+        if (!SETTING_RULES[key]) continue;                 // unknown names are ignored
+        const v = parseSetting(key, raw);
+        if (v === undefined) return { error: settingProblem(key) };
+        clean[key] = v;
+    }
+    if (Object.keys(clean).length === 0) return { error: 'Nothing to save.' };
+
+    const before = { ...(await loadSettings(true)).values };
+    const rows = Object.entries(clean).map(([key, v]) => ({ key, value: String(v), updated_at: new Date().toISOString() }));
+    const { error } = await supabase.from('app_settings').upsert(rows, { onConflict: 'key' });
+    if (error) {
+        console.error('SETTINGS SAVE ERROR:', error.message);
+        return { error: isMissingSchema(error) ? SCHEMA_MESSAGE_9 : 'Could not save the settings.', schema: isMissingSchema(error) };
+    }
+    settingsCache = null;
+    const after = { ...before, ...clean };
+    const changed = Object.keys(clean).filter((key) => clean[key] !== before[key]);
+    return { before, after, changed };
+}
+
+// The fare rules that are in force now
+async function currentFareRules() {
+    const v = (await loadSettings()).values;
+    return { base: v.fare_base, perKm: v.fare_per_km, minimum: v.fare_minimum, fuelPercent: v.fare_fuel_percent, round: v.fare_round };
+}
+
+// The fare matrix: fixed fares for single routes, kept in memory for 30 seconds like the settings
+const normName = (s) => String(s || '').trim().toLowerCase().replace(/\s+/g, ' ');
+const routeKey = (from, to) => normName(from) + '|' + normName(to);
+let routesCache = null;         // { rows, map, ready, missing, until }
+
+async function loadRoutes(force) {
+    const now = Date.now();
+    if (!force && routesCache && routesCache.until > now) return routesCache;
+
+    const { data, error } = await supabase
+        .from('fare_routes').select('id, origin_name, destination_name, fare, two_way, updated_at')
+        .order('origin_name', { ascending: true });
+    if (error) {
+        const missing = isMissingSchema(error);
+        if (!missing) console.error('FARE ROUTES LOAD ERROR:', error.message);
+        if (!missing && routesCache && routesCache.ready) { routesCache.until = now + 10 * 1000; return routesCache; }
+        routesCache = { rows: [], map: new Map(), ready: false, missing, until: now + (missing ? 60 * 1000 : 3 * 1000) };
+        return routesCache;
+    }
+
+    const rows = (data || []).map((r) => ({ ...r, fare: Number(r.fare), two_way: r.two_way !== false }));
+    const map = new Map();
+    for (const r of rows) if (r.two_way) map.set(routeKey(r.destination_name, r.origin_name), r.fare);   // the way back
+    for (const r of rows) map.set(routeKey(r.origin_name, r.destination_name), r.fare);                  // a route that is listed itself wins
+    routesCache = { rows, map, ready: true, missing: false, until: now + SETTINGS_TTL_MS };
+    return routesCache;
+}
+
+const forgetFareData = () => { settingsCache = null; routesCache = null; };
+
+// Straight-line distance in kilometres between two landmarks
+function distanceBetween(origin, destination) {
     const R = 6371;
     const toRad = (deg) => deg * (Math.PI / 180);
     const dLat = toRad(destination.latitude - origin.latitude);
@@ -250,19 +382,59 @@ function computeFare(origin, destination, discounted) {
         Math.sin(dLat / 2) * Math.sin(dLat / 2) +
         Math.cos(toRad(origin.latitude)) * Math.cos(toRad(destination.latitude)) *
         Math.sin(dLon / 2) * Math.sin(dLon / 2);
-    const distanceKm = R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+    return R * 2 * Math.atan2(Math.sqrt(a), Math.sqrt(1 - a));
+}
 
-    let baseFare = FARE_BASE;
-    if (distanceKm > 1.0) baseFare += (distanceKm - 1.0) * FARE_PER_KM;
+const FARE_DEFAULT_RULES = { base: FARE_BASE, perKm: FARE_PER_KM, minimum: 0, fuelPercent: 0, round: false, routeFare: null };
 
-    const totalFare = discounted ? baseFare * (1 - FARE_DISCOUNT) : baseFare;
+const roundUpPeso = (fare) => Math.ceil(parseFloat(fare.toFixed(2)));
+
+// The fare of a trip of this length from the distance (before the discount): base fare for the first kilometre, the fare for each
+// extra kilometre, the fuel adjustment, and not less than the minimum fare
+function fareForDistance(km, r) {
+    let fare = r.base;
+    if (km > 1.0) fare += (km - 1.0) * r.perKm;
+    fare *= 1 + r.fuelPercent / 100;
+    if (fare < r.minimum) fare = r.minimum;
+    return r.round ? roundUpPeso(fare) : fare;
+}
+
+// The fare that passengers pay on a route that has a fixed fare (before the discount): the fixed fare with the fuel adjustment
+function fareForRoute(fixedFare, r) {
+    const fare = fixedFare * (1 + r.fuelPercent / 100);
+    return r.round ? roundUpPeso(fare) : fare;
+}
+
+// The price of one trip.
+//   routeFare set     -> the fixed fare of that route (the fare matrix)
+//   routeFare is null -> base fare for the first kilometre, plus the fare for each extra kilometre, and not less than the minimum fare
+// Then the fuel adjustment (a percent that the administrator changes when the price of fuel changes) is added to either,
+// the fare can be rounded up to a whole peso, and the 20% discount (set by law) is taken off at the very end.
+function computeFare(origin, destination, discounted, rules) {
+    const r = rules || FARE_DEFAULT_RULES;
+    const distanceKm = distanceBetween(origin, destination);
+
+    const fixed = typeof r.routeFare === 'number' && r.routeFare > 0;
+    const source = fixed ? 'route' : 'distance';
+    const fare = fixed ? fareForRoute(r.routeFare, r) : fareForDistance(distanceKm, r);
+
+    const totalFare = discounted ? fare * (1 - FARE_DISCOUNT) : fare;
 
     return {
         distanceKm: parseFloat(distanceKm.toFixed(2)),
-        baseFare: parseFloat(baseFare.toFixed(2)),
+        baseFare: parseFloat(fare.toFixed(2)),
         totalFare: parseFloat(totalFare.toFixed(2)),
-        isDiscounted: discounted
+        isDiscounted: discounted,
+        fareSource: source,
+        fuelPercent: r.fuelPercent
     };
+}
+
+// computeFare with the numbers and the fixed fares that the administrator saved
+async function quoteFare(origin, destination, discounted, options) {
+    const [rules, routes] = await Promise.all([currentFareRules(), loadRoutes()]);
+    const fixed = options && options.ignoreRoute ? undefined : routes.map.get(routeKey(origin.name, destination.name));
+    return computeFare(origin, destination, discounted, { ...rules, routeFare: typeof fixed === 'number' && fixed > 0 ? fixed : null });
 }
 
 // ---------------------------------------------------------------------------
@@ -476,6 +648,382 @@ app.post('/login', rateLimit('login', 20, 15 * 60 * 1000), async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
+// Suspensions. A passenger who cancels a booking after a driver accepted it, and a driver who cancels a trip after
+// accepting it, cannot book (passenger) or accept bookings and go online (driver) for a number of days (3 by default,
+// the administrator can change it, and 0 switches suspensions off). The account can still log in. There is no
+// compensation: the app does not handle money. The administrator can lift a suspension, or suspend someone by hand.
+// ---------------------------------------------------------------------------
+const MONTH_NAMES = ['Jan', 'Feb', 'Mar', 'Apr', 'May', 'Jun', 'Jul', 'Aug', 'Sep', 'Oct', 'Nov', 'Dec'];
+
+// A date and time in Philippine time (UTC+8, no daylight saving), for example "Dec 2, 2026 11:36 PM"
+function phTime(iso) {
+    const d = new Date(new Date(iso).getTime() + 8 * 60 * 60 * 1000);
+    let hour = d.getUTCHours();
+    const ampm = hour >= 12 ? 'PM' : 'AM';
+    hour = hour % 12 || 12;
+    return `${MONTH_NAMES[d.getUTCMonth()]} ${d.getUTCDate()}, ${d.getUTCFullYear()} ${hour}:${String(d.getUTCMinutes()).padStart(2, '0')} ${ampm}`;
+}
+
+// The suspension that is in force for this account (or for the ID that this passenger uses), or null.
+// When the table does not exist yet (supabase_batch9.sql was not run) nobody is suspended.
+async function activeSuspension(userId, idKey) {
+    const nowIso = new Date().toISOString();
+    const look = async (column, value) => {
+        const { data, error } = await supabase
+            .from('suspensions').select('id, user_id, role, reason, ends_at')
+            .eq(column, value).is('lifted_at', null).gt('ends_at', nowIso)
+            .order('ends_at', { ascending: false }).limit(1);
+        if (error) {
+            if (isMissingSchema(error)) return null;
+            throw new Error(error.message);
+        }
+        return data && data.length ? data[0] : null;
+    };
+    return (await look('user_id', userId)) || (idKey ? await look('id_key', idKey) : null);
+}
+
+// The refusal that a suspended passenger or driver gets
+function suspensionReply(row, role) {
+    const reason = row.reason ? ' ' + String(row.reason).trim() : '';
+    return {
+        success: false,
+        code: 'ACCOUNT_SUSPENDED',
+        until: row.ends_at,
+        message: (role === 'driver' ? 'You cannot accept bookings until ' : 'You cannot book until ') + phTime(row.ends_at) + '.' + reason
+    };
+}
+
+// Starts a suspension. Returns the new row, or null when suspensions are switched off (0 days) or could not be saved.
+async function addSuspension({ userId, role, bookingId, reason, idKey, days }) {
+    const length = days !== undefined ? days : (await loadSettings()).values.suspension_days;
+    if (!length) return null;
+    const endsAt = new Date(Date.now() + length * 24 * 60 * 60 * 1000).toISOString();
+    const { data, error } = await supabase.from('suspensions').insert([{
+        user_id: userId, role, booking_id: bookingId || null, reason: reason || null, id_key: idKey || null, ends_at: endsAt
+    }]).select().single();
+    if (error) {
+        console.error('SUSPENSION INSERT ERROR:', error.message);
+        return null;
+    }
+    return data;
+}
+
+// The penalty for cancelling a trip that was already on the way
+async function suspendForCancel(role, userId, bookingId) {
+    let idKey = null;
+    if (role === 'passenger') {
+        const { data } = await supabase.from('passenger_profiles').select('id_key').eq('passenger_id', userId).maybeSingle();
+        idKey = data ? data.id_key : null;
+    }
+    return addSuspension({
+        userId, role, bookingId, idKey,
+        reason: role === 'driver' ? 'You cancelled a trip after accepting it.' : 'You cancelled a booking after a driver accepted it.'
+    });
+}
+
+// Marks a booking as cancelled and says who did it. The cancelled_by column comes from supabase_batch9.sql. When it does not
+// exist yet the booking is still cancelled, only without the name of who did it.
+// build(patch) must return the finished query (with select()).
+async function markCancelled(build, by) {
+    const stamp = new Date().toISOString();
+    let result = await build({ status: 'CANCELLED', cancelled_at: stamp, cancelled_by: by });
+    if (result.error && isMissingSchema(result.error)) result = await build({ status: 'CANCELLED', cancelled_at: stamp });
+    return result;
+}
+
+// ---------------------------------------------------------------------------
+// Passenger details. Before the first booking a passenger gives a home address and a valid ID: the kind of ID, its number,
+// the name that is written on it and a photo of it. The name on the ID must be the same as the name of the account, so every
+// booking belongs to a real, identified person. The administrator checks the photo (this can be switched off in the settings).
+// One ID can be used on one account only. The picture is kept in its own table and only the administrator ever sees it.
+// ---------------------------------------------------------------------------
+const ID_TYPES = [
+    'PhilSys National ID', "Driver's License", 'Passport', 'UMID', 'SSS ID', 'Postal ID', "Voter's ID", 'PRC ID',
+    'Senior Citizen ID', 'PWD ID', 'Student ID', 'Barangay ID', 'Other government ID'
+];
+const NAME_SUFFIXES = new Set(['jr', 'sr', 'ii', 'iii', 'iv']);
+const PASSENGER_PROFILE_COLUMNS = 'passenger_id, address, id_type, id_number, id_key, id_name, id_status, id_note, submitted_at, reviewed_at';
+
+const idTypeKey = (s) => String(s || '').toLowerCase().replace(/[^a-z0-9]/g, '');
+const idTypeOf = (s) => ID_TYPES.find((t) => idTypeKey(t) === idTypeKey(s)) || null;
+const cleanIdNumber = (s) => String(s === undefined || s === null ? '' : s).toUpperCase().replace(/\s+/g, ' ').trim();
+const idNumberProblem = (v) => !/^[A-Z0-9][A-Z0-9 \-/.]{2,29}$/.test(v) || v.replace(/[^A-Z0-9]/g, '').length < 4;
+
+// A fingerprint of the ID type and number. The same ID always gives the same fingerprint, but the number cannot be read from it.
+const idFingerprint = (type, number) =>
+    crypto.createHash('sha256').update('isabel-id|' + idTypeKey(type) + '|' + String(number).toUpperCase().replace(/[^A-Z0-9]/g, '')).digest('hex');
+
+// The words of a name, without capitals, accents, punctuation or Jr/Sr: "ROCHE, JOHN KENNETH A." gives roche john kenneth a
+function nameWords(value) {
+    return String(value || '')
+        .normalize('NFD').replace(/[̀-ͯ]/g, '')
+        .toLowerCase().replace(/[^a-z0-9]+/g, ' ')
+        .split(' ').filter((w) => w && !NAME_SUFFIXES.has(w));
+}
+
+// Every word of the small name is in the big one. A one-letter word (a middle initial) matches any word that starts with it.
+const coversWords = (big, small) => small.every((w) => (w.length === 1 ? big.some((x) => x[0] === w) : big.includes(w)));
+
+// Two spellings of the same person's name: every word of the shorter one is in the longer one. The order does not matter
+// ("ROCHE, JOHN" matches "John Roche") and a middle name may be missing on one side.
+function namesMatch(a, b) {
+    const x = nameWords(a);
+    const y = nameWords(b);
+    if (x.length === 0 || y.length === 0) return false;
+    // Initials alone are not a name: each side needs at least one whole word ("K R" matches nobody)
+    if (!x.some((w) => w.length > 1) || !y.some((w) => w.length > 1)) return false;
+    return coversWords(x, y) || coversWords(y, x);
+}
+
+// A name that a person types from an ID or a license: at least two whole words (first name and surname). A middle initial is fine.
+const hasFullName = (value) => nameWords(value).filter((w) => w.length > 1).length >= 2;
+
+// What the passenger still has to do before booking.
+//   p: the row of passenger_profiles (or null)   hasPhoto: a picture of the ID is stored
+//   fullName: the name of the account            approval: the administrator must approve the ID first
+// waiting is true when only the administrator's approval is missing.
+function passengerRequirements(p, hasPhoto, fullName, approval) {
+    const has = (v) => typeof v === 'string' && v.trim().length > 0;
+    const status = p && p.id_status ? p.id_status : 'NONE';
+    const text = (key, label, ok) => ({ key, label, ok, state: ok ? 'DONE' : 'MISSING', note: null });
+
+    let photoState = 'MISSING';
+    if (hasPhoto) photoState = status === 'APPROVED' ? 'APPROVED' : status === 'REJECTED' ? 'REJECTED' : 'PENDING';
+    const photoOk = photoState === 'APPROVED' || (photoState === 'PENDING' && !approval);
+    const photo = {
+        key: 'id_photo',
+        label: photoState === 'PENDING' && !photoOk ? 'Approval of your ID by the administrator' : 'Photo of your valid ID',
+        ok: photoOk,
+        state: photoState,
+        note: photoState === 'REJECTED' && p && p.id_note ? p.id_note : null
+    };
+
+    const items = [
+        text('address', 'Home address', has(p && p.address)),
+        text('id_type', 'Type of valid ID', !!(p && idTypeOf(p.id_type))),
+        text('id_number', 'ID number', has(p && p.id_number)),
+        text('id_name', 'Name on the ID', has(p && p.id_name) && namesMatch(p.id_name, fullName)),
+        photo
+    ];
+    const missing = items.filter((i) => !i.ok).map((i) => i.label);
+    const waiting = !photoOk && photoState === 'PENDING' && items.every((i) => i === photo || i.ok);
+    // The account is the first step, then each of the five items adds one step
+    const percent = Math.round(((1 + items.length - missing.length) / (1 + items.length)) * 100);
+    return { complete: missing.length === 0, waiting, percent, items, missing };
+}
+
+// One passenger's row and whether an ID picture is stored. Returns { row, hasPhoto } or { error }.
+async function loadPassengerProfile(passengerId) {
+    const { data: row, error } = await supabase
+        .from('passenger_profiles').select(PASSENGER_PROFILE_COLUMNS).eq('passenger_id', passengerId).maybeSingle();
+    if (error) return { error };
+    let hasPhoto = false;
+    if (row) {
+        const { data: pic, error: picError } = await supabase
+            .from('passenger_profiles').select('passenger_id').eq('passenger_id', passengerId).not('id_photo', 'is', null).limit(1);
+        if (picError) return { error: picError };
+        hasPhoto = !!(pic && pic.length);
+    }
+    return { row: row || null, hasPhoto };
+}
+
+const passengerIncompleteReply = (need) => need.waiting
+    ? {
+        success: false,
+        code: 'ID_PENDING_REVIEW',
+        percent: need.percent,
+        missing: need.missing,
+        message: 'Your ID is waiting for the administrator to check it. You can book as soon as it is approved.'
+    }
+    : {
+        success: false,
+        code: 'PROFILE_INCOMPLETE',
+        percent: need.percent,
+        missing: need.missing,
+        message: 'Complete your profile before booking. Your profile is ' + need.percent + '% complete. Still needed: ' + need.missing.join(', ') + '.'
+    };
+
+// Sends the refusal and returns false when this passenger may not book: suspended, or the details and the ID are not complete.
+// When the database update (supabase_batch9.sql) was not run the answer is 503, so the ID rule is never skipped by accident.
+async function passengerMayBook(passengerId, fullName, res) {
+    const prof = await loadPassengerProfile(passengerId);
+    if (prof.error) {
+        console.error('PASSENGER PROFILE ERROR:', prof.error.message);
+        const schema = isMissingSchema(prof.error);
+        res.status(schema ? 503 : 500).json({ success: false, message: schema ? SCHEMA_MESSAGE_9 : 'Server error.' });
+        return false;
+    }
+    const suspended = await activeSuspension(passengerId, prof.row && prof.row.id_key);
+    if (suspended) {
+        res.status(403).json(suspensionReply(suspended, 'passenger'));
+        return false;
+    }
+    const settings = (await loadSettings()).values;
+    const need = passengerRequirements(prof.row, prof.hasPhoto, fullName, settings.require_id_approval);
+    if (!need.complete) {
+        res.status(403).json(passengerIncompleteReply(need));
+        return false;
+    }
+    return true;
+}
+
+const passengerProfileFailure = (res, error) => {
+    console.error('PASSENGER PROFILE ERROR:', error && error.message);
+    const schema = isMissingSchema(error);
+    res.status(schema ? 503 : 500).json({ success: false, message: schema ? SCHEMA_MESSAGE_9 : 'Server error.' });
+};
+
+// The passenger's own details, what is still missing, and any suspension
+app.get('/passenger/me', requireAuth('passenger'), async (req, res) => {
+    try {
+        const { data: acc } = await supabase
+            .from('passengers').select('id, full_name, email, phone').eq('id', req.auth.sub).maybeSingle();
+        if (!acc) return res.status(401).json({ success: false, message: 'Please log in again.' });
+
+        const prof = await loadPassengerProfile(req.auth.sub);
+        if (prof.error) return passengerProfileFailure(res, prof.error);
+
+        const settings = (await loadSettings()).values;
+        const need = passengerRequirements(prof.row, prof.hasPhoto, acc.full_name, settings.require_id_approval);
+        const suspended = await activeSuspension(req.auth.sub, prof.row && prof.row.id_key);
+        const p = prof.row || {};
+
+        res.status(200).json({
+            success: true,
+            account: { full_name: acc.full_name, email: acc.email, phone: acc.phone },
+            profile: {
+                address: p.address || null,
+                id_type: p.id_type || null,
+                id_number: p.id_number || null,
+                id_name: p.id_name || null,
+                id_status: p.id_status || 'NONE',
+                id_note: p.id_status === 'REJECTED' ? (p.id_note || null) : null
+            },
+            requirements: { complete: need.complete, waiting: need.waiting, percent: need.percent, items: need.items, missing: need.missing },
+            can_book: need.complete && !suspended,
+            suspension: suspended ? { until: suspended.ends_at, reason: suspended.reason || null } : null,
+            rules: { suspension_days: settings.suspension_days, id_approval: settings.require_id_approval }
+        });
+    } catch (err) {
+        console.error('PASSENGER ME ERROR:', err);
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+// Saves the typed details and, when one is sent, the picture of the ID. Only what was sent is changed.
+// A change to the ID (type, number, name or picture) goes back to the administrator for a new check.
+app.post('/passenger/profile', requireAuth('passenger'), rateLimit('passengerprofile', 20, 60 * 60 * 1000), async (req, res) => {
+    try {
+        const passengerId = req.auth.sub;
+        const body = req.body || {};
+        const { data: acc } = await supabase.from('passengers').select('id, full_name').eq('id', passengerId).maybeSingle();
+        if (!acc) return res.status(401).json({ success: false, message: 'Please log in again.' });
+
+        const prof = await loadPassengerProfile(passengerId);
+        if (prof.error) return passengerProfileFailure(res, prof.error);
+        const old = prof.row || {};
+        const bad = (message, code) => res.status(400).json({ success: false, message, ...(code ? { code } : {}) });
+
+        const next = {};
+        if (body.address !== undefined) {
+            const v = cleanText(body.address, 200);
+            if (v.length < 5) return bad('Enter your complete home address.');
+            next.address = v;
+        }
+        if (body.id_type !== undefined) {
+            const t = idTypeOf(body.id_type);
+            if (!t) return bad('Choose the type of your valid ID.');
+            next.id_type = t;
+        }
+        if (body.id_number !== undefined) {
+            const v = cleanIdNumber(body.id_number);
+            if (idNumberProblem(v)) return bad('Enter the ID number exactly as it is written on your ID.');
+            next.id_number = v;
+        }
+        if (body.id_name !== undefined) {
+            const v = cleanText(body.id_name, 100);
+            if (!hasFullName(v)) return bad('Enter your full name exactly as it is written on your ID.');
+            if (!namesMatch(v, acc.full_name)) {
+                return bad('The name on your ID must be the same as the name of your account (' + acc.full_name +
+                    '). If your account name is wrong, tell the administrator through Help & support.', 'NAME_MISMATCH');
+            }
+            next.id_name = v;
+        }
+        let newPhoto = null;
+        if (body.id_photo) {
+            const problem = jpegProblem(body.id_photo);
+            if (problem) return bad(jpegMessage(problem, 'ID photo'));
+            newPhoto = String(body.id_photo);
+        }
+        if (Object.keys(next).length === 0 && !newPhoto) return bad('Nothing to save.');
+
+        const merged = { ...old, ...next };
+        const hasPhoto = prof.hasPhoto || newPhoto !== null;
+        const idChanged = newPhoto !== null || ['id_type', 'id_number', 'id_name'].some((k) => next[k] !== undefined && next[k] !== old[k]);
+        const idComplete = !!(merged.id_type && merged.id_number && merged.id_name && hasPhoto);
+
+        // One ID, one account
+        const key = merged.id_type && merged.id_number ? idFingerprint(merged.id_type, merged.id_number) : null;
+        if (key && key !== old.id_key) {
+            const { data: used, error: usedError } = await supabase
+                .from('passenger_profiles').select('passenger_id').eq('id_key', key).neq('passenger_id', passengerId).limit(1);
+            if (usedError) return passengerProfileFailure(res, usedError);
+            if (used && used.length > 0) {
+                return res.status(409).json({
+                    success: false, code: 'ID_IN_USE',
+                    message: 'This ID is already registered to another account. One ID can be used on one account only. If it is your ID, tell the administrator through Help & support.'
+                });
+            }
+        }
+
+        const now = new Date().toISOString();
+        const values = { ...next, id_key: key, updated_at: now };
+        if (newPhoto) values.id_photo = newPhoto;
+        let status = old.id_status || 'NONE';
+        if (idChanged) {
+            status = idComplete ? 'PENDING' : 'NONE';
+            values.id_note = null;
+            values.reviewed_at = null;
+            values.submitted_at = idComplete ? now : null;
+        }
+        values.id_status = status;
+
+        const saved = prof.row
+            ? await supabase.from('passenger_profiles').update(values).eq('passenger_id', passengerId)
+            : await supabase.from('passenger_profiles').insert([{ passenger_id: passengerId, ...values }]);
+        if (saved.error) {
+            if (saved.error.code === '23505') {
+                return res.status(409).json({ success: false, code: 'ID_IN_USE', message: 'This ID is already registered to another account. One ID can be used on one account only.' });
+            }
+            return passengerProfileFailure(res, saved.error);
+        }
+
+        const settings = (await loadSettings()).values;
+        const after = { ...merged, id_status: status, id_note: idChanged ? null : old.id_note };
+        const need = passengerRequirements(after, hasPhoto, acc.full_name, settings.require_id_approval);
+        let message;
+        if (need.complete) message = 'Saved. Your profile is complete. You can book a ride now.';
+        else if (need.waiting) message = 'Saved. The administrator will check your ID. You can book as soon as it is approved.';
+        else if (status === 'REJECTED') message = 'Saved. Your ID was rejected' + (old.id_note ? ': ' + old.id_note : '.') + ' Change the details or send a new photo of the ID.';
+        else message = 'Saved. Your profile is ' + need.percent + '% complete. Still needed: ' + need.missing.join(', ') + '.';
+
+        res.status(200).json({
+            success: true,
+            message,
+            complete: need.complete,
+            waiting: need.waiting,
+            percent: need.percent,
+            missing: need.missing,
+            status,
+            pictures: newPhoto ? ['id_photo'] : []
+        });
+    } catch (err) {
+        console.error('PASSENGER PROFILE SAVE ERROR:', err);
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+// ---------------------------------------------------------------------------
 // Driver requirements. Before a driver can accept a booking, the profile must be complete:
 // own photo, vehicle photo, LGU license photo, LGU license number, owner or renting, kind of vehicle,
 // vehicle color, plate number and home address. The administrator can reject a picture; it then counts as missing again.
@@ -487,6 +1035,9 @@ const VEHICLE_TYPES = ['E-Racal', 'Tricycle', 'Pedicab', 'Motorcycle', 'Van', 'C
 const OWNERSHIP_TYPES = ['OWNER', 'RENTING'];
 const PHOTO_MAX_CHARS = 200000;
 const SCHEMA_MESSAGE = 'The server database needs its latest update (supabase_batch6.sql). Please tell the administrator.';
+// The error names the column or the table that does not exist, which tells which SQL file was not run
+const schemaMessageFor = (error) =>
+    /lgu_license_name|cancelled_by|passenger_profiles|app_settings|fare_routes|suspensions/.test(String(error && error.message)) ? SCHEMA_MESSAGE_9 : SCHEMA_MESSAGE;
 
 // A missing column or table means that the SQL update was not run yet
 const isMissingSchema = (error) => !!error && ['42703', '42P01', 'PGRST204', 'PGRST205'].includes(String(error.code));
@@ -512,8 +1063,9 @@ function normalizePictureNames(body) {
 
 // The typed details of the vehicle and the driver. Only the fields that were sent are read.
 // strict: a field that was sent may not be empty (used at registration, where the app asks for all of them).
+// registeredName: the name the driver registered with. The name written on the LGU license must be the same.
 // Returns { update } with the cleaned values, or { error } with a message for the driver.
-function readVehicleDetails(body, strict) {
+function readVehicleDetails(body, strict, registeredName) {
     const update = {};
     const fail = (message) => ({ error: message });
 
@@ -543,6 +1095,15 @@ function readVehicleDetails(body, strict) {
         if (!v) return fail('Enter your LGU license number.');
         update.lgu_license_no = v;
     }
+    if (body.lgu_license_name !== undefined) {
+        const v = cleanText(body.lgu_license_name, 100);
+        if (!hasFullName(v)) return fail('Enter your full name exactly as it is written on your LGU license.');
+        if (registeredName && !namesMatch(v, registeredName)) {
+            return fail('The name on your LGU license must be the same as the name you registered with (' + registeredName +
+                '). If your registered name is wrong, tell the administrator through Help & support.');
+        }
+        update.lgu_license_name = v;
+    }
     if (body.plate_number !== undefined) {
         const v = cleanText(body.plate_number, 12).toUpperCase();
         if (strict && !v) return fail('Enter the plate number of your vehicle.');
@@ -560,12 +1121,15 @@ function driverRequirements(d, docs) {
         return { key, label, ok: state === 'PENDING' || state === 'APPROVED', state, note: state === 'REJECTED' && note ? note : null };
     };
     const text = (key, label, ok) => ({ key, label, ok, state: ok ? 'DONE' : 'MISSING', note: null });
+    // The name written on the LGU license must be the same as the registered name. undefined means the license name column
+    // does not exist yet (supabase_batch9.sql was not run), and then the name is not checked.
+    const licenseNameOk = d.lgu_license_name === undefined ? true : (has(d.lgu_license_name) && namesMatch(d.lgu_license_name, d.full_name));
 
     const items = [
         pic('photo', 'Your photo', d.photo_status, null),
         pic('vehicle_photo', 'Photo of your vehicle', docs && docs.vehicle_photo_status, docs && docs.vehicle_photo_note),
         pic('license_photo', 'LGU license photo', docs && docs.license_photo_status, docs && docs.license_photo_note),
-        text('lgu_license_no', 'LGU license number', has(d.lgu_license_no)),
+        text('lgu_license_no', 'LGU license number and name', has(d.lgu_license_no) && licenseNameOk),
         text('vehicle_ownership', 'Owner or renting', OWNERSHIP_TYPES.includes(d.vehicle_ownership)),
         text('vehicle_type', 'Kind of vehicle', VEHICLE_TYPES.includes(d.vehicle_type)),
         text('vehicle_color', 'Vehicle color', has(d.vehicle_color)),
@@ -582,9 +1146,19 @@ function driverRequirements(d, docs) {
 const REQUIREMENT_COLUMNS = 'id, photo_status, plate_number, vehicle_ownership, vehicle_type, vehicle_color, address, lgu_license_no';
 const DOCUMENT_STATUS_COLUMNS = 'vehicle_photo_status, vehicle_photo_note, license_photo_status, license_photo_note';
 
+// A drivers query that also asks for the registered name and the name written on the LGU license. When that column does not
+// exist yet (supabase_batch9.sql was not run) the same query runs again without it, and the license name is not checked until
+// the update is done, so drivers are never locked out by a forgotten SQL step.
+// build(query) adds the filters, for example (q) => q.eq('id', driverId).maybeSingle().
+async function driversQuery(columns, build) {
+    let result = await build(supabase.from('drivers').select(columns + ', full_name, lgu_license_name'));
+    if (result.error && isMissingSchema(result.error)) result = await build(supabase.from('drivers').select(columns + ', full_name'));
+    return result;
+}
+
 // One driver's requirements, from the database. Returns { complete, items, missing } or { error } or { notFound }.
 async function loadRequirements(driverId) {
-    const { data: d, error } = await supabase.from('drivers').select(REQUIREMENT_COLUMNS).eq('id', driverId).maybeSingle();
+    const { data: d, error } = await driversQuery(REQUIREMENT_COLUMNS, (q) => q.eq('id', driverId).maybeSingle());
     if (error) return { error };
     if (!d) return { notFound: true };
     const { data: docs, error: docsError } = await supabase
@@ -637,7 +1211,7 @@ async function completeProfileIds(ids) {
     }
     if (ask.length === 0) return result;
 
-    const { data: rows, error } = await supabase.from('drivers').select(REQUIREMENT_COLUMNS).in('id', ask);
+    const { data: rows, error } = await driversQuery(REQUIREMENT_COLUMNS, (q) => q.in('id', ask));
     const { data: docs, error: docsError } = await supabase
         .from('driver_documents').select('driver_id, ' + DOCUMENT_STATUS_COLUMNS).in('driver_id', ask);
     if (error || docsError) {
@@ -680,7 +1254,7 @@ app.post('/driver-register', rateLimit('driver-register', 10, 60 * 60 * 1000), a
         // Vehicle and address details, and the three pictures (the app asks for all of them; an older app sends none,
         // and then the driver has to complete the profile before accepting bookings)
         normalizePictureNames(req.body);
-        const details = readVehicleDetails(req.body, true);
+        const details = readVehicleDetails(req.body, true, nameToSave);
         if (details.error) return res.status(400).json({ success: false, message: details.error });
 
         const pictures = {};
@@ -712,7 +1286,7 @@ app.post('/driver-register', rateLimit('driver-register', 10, 60 * 60 * 1000), a
 
         if (error) {
             console.error('DRIVER INSERT ERROR:', error);
-            if (isMissingSchema(error)) return res.status(503).json({ success: false, message: SCHEMA_MESSAGE });
+            if (isMissingSchema(error)) return res.status(503).json({ success: false, message: schemaMessageFor(error) });
             return res.status(400).json({ success: false, message: 'Could not register. This email may already be in use.' });
         }
 
@@ -1014,7 +1588,7 @@ app.post('/calculate-fare', rateLimit('fare', 120, 15 * 60 * 1000), async (req, 
             return res.status(400).json({ success: false, message: 'Invalid landmarks specified.' });
         }
 
-        res.status(200).json(computeFare(origin, destination, isDiscounted === true || isDiscounted === 'true'));
+        res.status(200).json(await quoteFare(origin, destination, isDiscounted === true || isDiscounted === 'true'));
     } catch (err) {
         console.error('FARE ERROR:', err);
         res.status(500).json({ success: false, message: 'Server error.' });
@@ -1056,6 +1630,8 @@ app.post('/driver-status', requireAuth('driver'), async (req, res) => {
             }
             // A driver whose profile is not complete may go online and look at the bookings. Accepting needs the
             // complete profile, and passengers do not see the driver on the map until then.
+            const suspended = await activeSuspension(driverId);
+            if (suspended) return res.status(403).json(suspensionReply(suspended, 'driver'));
         }
 
         const { error } = await supabase.from('drivers').update({ is_online: isOnline }).eq('id', driverId);
@@ -1109,6 +1685,9 @@ app.post('/bookings', requireAuth('passenger'), rateLimit('booking', 30, 60 * 60
             return res.status(401).json({ success: false, message: 'Please log in again.' });
         }
 
+        // Fake bookings are stopped here: the passenger must not be suspended, and the details and the valid ID must be complete
+        if (!(await passengerMayBook(passengerId, passenger.full_name, res))) return;
+
         // The price is computed here from the landmark coordinates; whatever the phone sends is ignored
         const { data: landmarks } = await supabase
             .from('landmarks').select('*').in('name', [pickupName, destinationName]);
@@ -1119,7 +1698,7 @@ app.post('/bookings', requireAuth('passenger'), rateLimit('booking', 30, 60 * 60
             return res.status(400).json({ success: false, message: 'Invalid pickup or destination.' });
         }
 
-        const fare = computeFare(origin, destination, isDiscounted === true);
+        const fare = await quoteFare(origin, destination, isDiscounted === true);
 
         const { data: existing } = await supabase
             .from('bookings')
@@ -1254,6 +1833,10 @@ app.post('/bookings/:id/accept', requireAuth('driver'), async (req, res) => {
         }
         if (!(await driverProfileAllows(driverId, res))) return;
 
+        // A driver who cancelled a trip that was already on the way cannot accept bookings for a few days
+        const suspended = await activeSuspension(driverId);
+        if (suspended) return res.status(403).json(suspensionReply(suspended, 'driver'));
+
         const { data: busy } = await supabase
             .from('bookings').select('id').eq('driver_id', driverId).eq('status', 'ACCEPTED').limit(1);
 
@@ -1315,29 +1898,91 @@ app.post('/bookings/:id/complete', requireAuth('driver'), async (req, res) => {
     }
 });
 
-// A passenger can cancel while waiting or after a driver accepted
+// A passenger can cancel while waiting or after a driver accepted.
+// Cancelling a booking that a driver already accepted (the driver is on the way) suspends the passenger from booking for a
+// number of days (3 by default). Cancelling while the booking is still waiting costs nothing. There is no compensation.
 app.post('/bookings/:id/cancel', requireAuth('passenger'), async (req, res) => {
     try {
-        const { data, error } = await supabase
-            .from('bookings')
-            .update({ status: 'CANCELLED', cancelled_at: new Date().toISOString() })
-            .eq('id', req.params.id)
-            .eq('passenger_id', req.auth.sub)
-            .in('status', ['PENDING', 'ACCEPTED'])
-            .select();
+        let booking = null;
+        let wasAccepted = false;
 
-        if (error) return res.status(400).json({ success: false, message: 'Could not cancel the booking.' });
-        if (!data || data.length === 0) {
+        // The status is read first, because it decides about the penalty. The change itself only happens while the
+        // status is still the same, so a driver who accepts at the same moment cannot slip through unnoticed (it is tried again).
+        for (let attempt = 0; attempt < 3 && !booking; attempt++) {
+            const { data: current, error: findError } = await supabase
+                .from('bookings').select('id, status')
+                .eq('id', req.params.id).eq('passenger_id', req.auth.sub).maybeSingle();
+            if (findError) return res.status(400).json({ success: false, message: 'Could not cancel the booking.' });
+            if (!current || !['PENDING', 'ACCEPTED'].includes(current.status)) break;
+
+            const { data, error } = await markCancelled((patch) => supabase
+                .from('bookings').update(patch)
+                .eq('id', req.params.id).eq('passenger_id', req.auth.sub).eq('status', current.status).select(), 'PASSENGER');
+            if (error) return res.status(400).json({ success: false, message: 'Could not cancel the booking.' });
+            if (data && data.length > 0) {
+                booking = data[0];
+                wasAccepted = current.status === 'ACCEPTED';
+            }
+        }
+        if (!booking) {
             return res.status(409).json({ success: false, message: 'This booking can no longer be cancelled.' });
         }
 
-        const booking = data[0];
-        io.to(`booking:${booking.id}`).emit('booking_cancelled', { id: booking.id });
+        io.to(`booking:${booking.id}`).emit('booking_cancelled', { id: booking.id, by: 'PASSENGER' });
         io.to('drivers').emit('booking_taken', { id: booking.id });   // removes it from every driver's list
 
-        res.status(200).json({ success: true, message: 'Booking cancelled', booking });
+        const penalty = wasAccepted ? await suspendForCancel('passenger', req.auth.sub, booking.id) : null;
+        if (penalty) logAdmin('PASSENGER_SUSPENDED', (booking.passenger_name || req.auth.sub) + ' cancelled an accepted booking, until ' + penalty.ends_at);
+
+        res.status(200).json({
+            success: true,
+            message: penalty
+                ? 'Booking cancelled. Because a driver was already on the way, you cannot book until ' + phTime(penalty.ends_at) + '.'
+                : 'Booking cancelled',
+            booking,
+            penalized: !!penalty,
+            suspended_until: penalty ? penalty.ends_at : null
+        });
     } catch (err) {
         console.error('BOOKING CANCEL ERROR:', err);
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+// A driver can cancel a trip that he or she accepted. The passenger is told, and can book again at once.
+// The driver cannot accept bookings or go online for a number of days (3 by default). There is no compensation.
+app.post('/bookings/:id/driver-cancel', requireAuth('driver'), async (req, res) => {
+    try {
+        const { data, error } = await markCancelled((patch) => supabase
+            .from('bookings').update(patch)
+            .eq('id', req.params.id).eq('driver_id', req.auth.sub).eq('status', 'ACCEPTED').select(), 'DRIVER');
+        if (error) return res.status(400).json({ success: false, message: 'Could not cancel the trip.' });
+        if (!data || data.length === 0) {
+            return res.status(409).json({ success: false, message: 'There is no active trip to cancel.' });
+        }
+        const booking = data[0];
+
+        io.to(`booking:${booking.id}`).to(`passenger:${booking.passenger_id}`).emit('booking_cancelled', { id: booking.id, by: 'DRIVER' });
+
+        const penalty = await suspendForCancel('driver', req.auth.sub, booking.id);
+        if (penalty) {
+            // A suspended driver is taken off the map right away
+            await supabase.from('drivers').update({ is_online: false }).eq('id', req.auth.sub);
+            io.emit('driver_offline', { driverId: req.auth.sub });
+            logAdmin('DRIVER_SUSPENDED_FOR_CANCEL', (booking.driver_name || req.auth.sub) + ' cancelled an accepted trip, until ' + penalty.ends_at);
+        }
+
+        res.status(200).json({
+            success: true,
+            message: penalty
+                ? 'Trip cancelled. You cannot accept bookings until ' + phTime(penalty.ends_at) + '.'
+                : 'Trip cancelled',
+            booking: viewFor('driver', booking),
+            penalized: !!penalty,
+            suspended_until: penalty ? penalty.ends_at : null
+        });
+    } catch (err) {
+        console.error('DRIVER CANCEL ERROR:', err);
         res.status(500).json({ success: false, message: 'Server error.' });
     }
 });
@@ -1614,8 +2259,7 @@ app.get('/driver/me', requireAuth('driver'), async (req, res) => {
         const profile = await driverPublicProfile(req.auth.sub);
         if (!profile) return res.status(404).json({ success: false, message: 'Driver not found.' });
 
-        const { data: own } = await supabase
-            .from('drivers').select('photo, vehicle_ownership, address, lgu_license_no').eq('id', req.auth.sub).maybeSingle();
+        const { data: own } = await driversQuery('photo, vehicle_ownership, address, lgu_license_no', (q) => q.eq('id', req.auth.sub).maybeSingle());
         const need = await loadRequirements(req.auth.sub);
         if (need.error) throw Object.assign(new Error(need.error.message), { schema: isMissingSchema(need.error) });
 
@@ -1626,7 +2270,8 @@ app.get('/driver/me', requireAuth('driver'), async (req, res) => {
                 photo: own ? own.photo : null,
                 vehicle_ownership: own ? own.vehicle_ownership : null,
                 address: own ? own.address : null,
-                lgu_license_no: own ? own.lgu_license_no : null
+                lgu_license_no: own ? own.lgu_license_no : null,
+                lgu_license_name: own ? (own.lgu_license_name || null) : null
             },
             requirements: { complete: need.complete, percent: need.percent, items: need.items, missing: need.missing }
         });
@@ -1682,10 +2327,14 @@ app.get('/driver/overview', requireAuth('driver'), async (req, res) => {
         if (need.error) throw Object.assign(new Error(need.error.message), { schema: isMissingSchema(need.error) });
         if (need.notFound) return res.status(404).json({ success: false, message: 'Driver not found.' });
 
+        const suspended = await activeSuspension(req.auth.sub);
         res.status(200).json({
             success: true,
             requirements: { complete: need.complete, percent: need.percent, items: need.items, missing: need.missing },
-            ratings: await ratingSummary(req.auth.sub)
+            ratings: await ratingSummary(req.auth.sub),
+            suspension: suspended ? { until: suspended.ends_at, reason: suspended.reason || null } : null,
+            // So the app can say how many days a driver is suspended for when a trip is cancelled
+            rules: { suspension_days: (await loadSettings()).values.suspension_days }
         });
     } catch (err) {
         profileFailure(res, err);
@@ -1734,7 +2383,8 @@ async function saveDriverDocuments(driverId, docs) {
 app.post('/driver/profile', requireAuth('driver'), rateLimit('driverprofile', 20, 60 * 60 * 1000), async (req, res) => {
     try {
         normalizePictureNames(req.body);
-        const typed = readVehicleDetails(req.body, false);
+        const { data: me } = await supabase.from('drivers').select('full_name').eq('id', req.auth.sub).maybeSingle();
+        const typed = readVehicleDetails(req.body, false, me ? me.full_name : '');
         if (typed.error) return res.status(400).json({ success: false, message: typed.error });
         const update = typed.update;
         const docs = {};
@@ -1768,7 +2418,7 @@ app.post('/driver/profile', requireAuth('driver'), rateLimit('driverprofile', 20
             const { error } = await supabase.from('drivers').update(update).eq('id', req.auth.sub);
             if (error) {
                 console.error('DRIVER PROFILE SAVE ERROR:', error);
-                if (isMissingSchema(error)) return res.status(503).json({ success: false, message: SCHEMA_MESSAGE });
+                if (isMissingSchema(error)) return res.status(503).json({ success: false, message: schemaMessageFor(error) });
                 return res.status(400).json({ success: false, message: 'Could not save your profile.' });
             }
         }
@@ -1776,7 +2426,7 @@ app.post('/driver/profile', requireAuth('driver'), rateLimit('driverprofile', 20
             const { error } = await saveDriverDocuments(req.auth.sub, docs);
             if (error) {
                 console.error('DRIVER DOCUMENTS SAVE ERROR:', error);
-                if (isMissingSchema(error)) return res.status(503).json({ success: false, message: SCHEMA_MESSAGE });
+                if (isMissingSchema(error)) return res.status(503).json({ success: false, message: schemaMessageFor(error) });
                 return res.status(400).json({ success: false, message: 'Could not save your pictures.' });
             }
         }
@@ -1950,7 +2600,12 @@ async function eraseAccount(role, id) {
     await supabase.from('password_resets').delete().eq('email', acc.email).eq('role', role);
     if (role === 'driver') {
         await supabase.from('driver_documents').delete().eq('driver_id', id);
+        await supabase.from('drivers').update({ lgu_license_name: null }).eq('id', id);   // only works after supabase_batch9.sql; the error is ignored
         forgetRequirements(id);
+    } else {
+        // The ID details and the ID picture are erased too. Suspension records stay (they hold only a fingerprint of the ID),
+        // so deleting the account and registering again does not get around a suspension.
+        await supabase.from('passenger_profiles').delete().eq('passenger_id', id);
     }
 
     // Old login tokens and open connections stop working right away
@@ -2152,11 +2807,19 @@ app.post('/support/messages', requireAuth(), rateLimit('support', 40, 60 * 60 * 
 // always match how the system really works. Fare numbers come from the same constants as computeFare.
 // ---------------------------------------------------------------------------
 const peso = (n) => '₱' + n.toFixed(2);
-const sampleFare = (km, discounted) => {
-    const base = FARE_BASE + (km > 1 ? (km - 1) * FARE_PER_KM : 0);
+// The fare of a trip of this many kilometres, with the fare rules that are in force (the same formula as computeFare)
+const sampleFare = (km, discounted, rules) => {
+    const base = fareForDistance(km, rules || FARE_DEFAULT_RULES);
     return discounted ? base * (1 - FARE_DISCOUNT) : base;
 };
 const DISCOUNT_PERCENT = Math.round(FARE_DISCOUNT * 100);
+
+// The numbers that the answers below depend on. An answer can be a text, or a function that builds the text from these.
+async function faqFacts() {
+    const s = (await loadSettings()).values;
+    return { rules: await currentFareRules(), days: s.suspension_days, approval: s.require_id_approval, fuelNote: s.fare_note, discountPercent: DISCOUNT_PERCENT };
+}
+const answerOf = async (f) => (typeof f.answer === 'function' ? f.answer(await faqFacts()) : f.answer);
 const BOTH = ['passenger', 'driver'];
 
 // How a question is matched to a topic (see matchFaq below):
@@ -2169,26 +2832,59 @@ const FAQ = [
         id: 'book', roles: ['passenger'], title: 'How do I book a ride?',
         strong: ['book a ride', 'how to book', 'how do i book', 'make a booking'],
         keywords: ['book', 'ride', 'pickup', 'pick up', 'order', 'reserve', 'request a ride', 'how to use', 'sakay', 'magpa'],
-        answer: `Choose your pickup and your destination, then tap Calculate fare. Check the fare and tap Confirm booking. Then wait for a driver to accept. You can have one active booking at a time, and a booking that nobody accepts is cancelled after ${PENDING_EXPIRY_MINUTES} minutes.`
+        answer: () => `Choose your pickup and your destination, then tap Calculate fare. Check the fare and tap Confirm booking. Then wait for a driver to accept. You can have one active booking at a time, and a booking that nobody accepts is cancelled after ${PENDING_EXPIRY_MINUTES} minutes. Before your first booking you must complete your profile: your home address and a valid ID (Profile, then My details & valid ID).`
     },
     {
         id: 'fare', roles: ['passenger', 'driver'], title: 'How is the fare computed?',
         strong: ['fare', 'how much', 'magkano', 'tagpira', 'pila', 'presyo'],
         keywords: ['price', 'cost', 'rate', 'charge', 'kilometer', 'kilometre', 'km', 'distance', 'expensive'],
-        answer: `The fare is ${peso(FARE_BASE)} for the first kilometre plus ${peso(FARE_PER_KM)} for each extra kilometre. The distance is measured in a straight line between the pickup and the destination. Example: 3 km costs ${peso(sampleFare(3, false))}. The server calculates the fare, so the app cannot change it.`
+        answer: (f) => {
+            const r = f.rules;
+            const minimum = r.minimum > 0 ? ` No trip costs less than ${peso(r.minimum)}.` : '';
+            const fuel = r.fuelPercent !== 0
+                ? ` The fares include a fuel adjustment of ${r.fuelPercent > 0 ? '+' : ''}${r.fuelPercent}%${f.fuelNote ? ' (' + f.fuelNote + ')' : ''}.`
+                : '';
+            return `The fare is ${peso(r.base)} for the first kilometre plus ${peso(r.perKm)} for each extra kilometre.${minimum}${fuel} ` +
+                `Some routes have a fixed fare that the administrator set. The distance is measured in a straight line between the pickup and the destination. ` +
+                `Example: 3 km costs ${peso(sampleFare(3, false, r))}. The server calculates the fare, so the app cannot change it. ` +
+                `When the price of fuel changes, the administrator updates the fares, and every new booking uses the new fare.`;
+        }
     },
     {
         id: 'discount', roles: ['passenger'], title: 'Who gets the discount?',
         strong: ['discount', 'student', 'senior', 'pwd', 'diskwento', 'bawas'],
         keywords: ['disabled', 'id'],
-        answer: `Students, senior citizens and PWDs get ${DISCOUNT_PERCENT}% off. Tick the discount box before you tap Calculate fare. Example: 3 km costs ${peso(sampleFare(3, true))} with the discount. The app does not check IDs, so tick the box only if you qualify, and keep your ID with you.`
+        answer: (f) => `Students, senior citizens and PWDs get ${f.discountPercent}% off. Tick the discount box before you tap Calculate fare. Example: 3 km costs ${peso(sampleFare(3, true, f.rules))} with the discount. The app does not check if your ID is a student, senior citizen or PWD ID, so tick the box only if you qualify, and keep that ID with you.`
     },
     {
         id: 'cancel', roles: ['passenger'], title: 'Can I cancel my booking?',
         strong: ['cancel', 'kansela'],
         keywords: ['undo', 'wrong booking', 'mistake', 'stop booking'],
         patterns: [/\b(delete|remove)\b.*\b(booking|ride|trip)\b/],
-        answer: `Yes. While your booking is waiting, or after a driver accepted it, tap Cancel booking. A booking that nobody accepts is cancelled automatically after ${PENDING_EXPIRY_MINUTES} minutes.`
+        answer: (f) => `Yes. While your booking is waiting, or after a driver accepted it, tap Cancel booking. ` +
+            (f.days > 0
+                ? `Cancelling while the booking is still waiting costs nothing. But once a driver accepted and is on the way, your account cannot book for ${f.days} days, so cancel only if you really have to. `
+                : '') +
+            `A booking that nobody accepts is cancelled automatically after ${PENDING_EXPIRY_MINUTES} minutes.`
+    },
+    {
+        id: 'profile_id', roles: ['passenger'], title: 'Why must I complete my profile and ID?',
+        strong: ['valid id', 'my details', 'complete my profile', 'complete your profile', 'profile before', 'name on id', 'id name', 'id approval', 'verify my id'],
+        keywords: ['profile', 'identity', 'address', 'approved', 'approve', 'pending'],
+        patterns: [/(complete|finish|fill).*(profile|details)/, /\bname\b.*\bid\b/],
+        answer: (f) => `To stop fake bookings, every passenger completes the profile before booking: your home address, the type of your valid ID, the ID number, your name exactly as it is written on the ID (it must be the same as the name of your account) and a photo of the ID. ` +
+            (f.approval
+                ? 'The administrator checks the ID, and you can book as soon as it is approved. '
+                : 'You can book as soon as you save, and the administrator can still reject an ID that does not match. ') +
+            `One ID can be used on one account only. Open Profile, then My details & valid ID. Only the administrator can see your ID.`
+    },
+    {
+        id: 'suspended', roles: ['passenger'], title: 'Why can I not book? (suspended)',
+        strong: ['suspended', 'suspend', 'cannot book', "can't book", 'cant book', 'not able to book', 'blocked', 'banned'],
+        keywords: ['penalty', 'locked'],
+        answer: (f) => f.days > 0
+            ? `If you cancel a booking after a driver accepted it and was already on the way, your account cannot book for ${f.days} days. You can still log in, see your trip history and chat with the administrator. The date when you can book again is shown when you try to book. If you think it is a mistake, tell the administrator through Help & support.`
+            : 'Your account is not suspended automatically. If you cannot book, complete your profile first (home address and valid ID), or tell the administrator through Help & support.'
     },
     {
         id: 'no_driver', roles: ['passenger'], title: 'No driver is accepting my booking',
@@ -2243,13 +2939,21 @@ const FAQ = [
         strong: ['requirement', 'requirements', 'complete my profile', 'complete profile', 'profile incomplete', 'incomplete', 'lgu', 'license', 'licence', 'permit', 'cannot accept', 'can\'t accept', 'cant accept', 'owner or renting', 'renting'],
         keywords: ['complete', 'profile', 'missing'],
         patterns: [/(complete|finish|fill).*(profile|requirement)/],
-        answer: 'For safety, you must complete your profile before you can accept a booking. Your profile shows a percentage, like a wallet app. Your account starts at 10%, and each of these nine items adds 10%: your photo, a photo of your vehicle, a photo of your LGU license, your LGU license number, if you own the vehicle or are renting it, the kind of vehicle, its color, your plate number and your home address. At 100% you are fully verified. Until then you can go online and see bookings, but Accept says to complete your profile first, and passengers do not see you on the map. Open Profile & QR and fill in what is missing. The administrator checks your pictures, and a rejected picture must be sent again.'
+        answer: 'For safety, you must complete your profile before you can accept a booking. Your profile shows a percentage, like a wallet app. Your account starts at 10%, and each of these nine items adds 10%: your photo, a photo of your vehicle, a photo of your LGU license, your LGU license number and the name written on it (it must be the same as the name you registered with), if you own the vehicle or are renting it, the kind of vehicle, its color, your plate number and your home address. At 100% you are fully verified. Until then you can go online and see bookings, but Accept says to complete your profile first, and passengers do not see you on the map. Open Profile & QR and fill in what is missing. The administrator checks your pictures, and a rejected picture must be sent again.'
     },
     {
         id: 'd_online', roles: ['driver'], title: 'How do I get bookings?',
         strong: ['go online', 'online', 'offline', 'not receiving', 'no bookings', 'no booking', 'walang booking', 'accept booking'],
         keywords: ['receive', 'get booking', 'accept', 'request'],
         answer: 'Switch Online on the dashboard and keep the app open, so your location is shared. New bookings appear on your dashboard, and you tap Accept Booking. You can have one trip at a time, so finish the current trip first. Only verified drivers can go online, and to accept a booking your profile must be 100% complete.'
+    },
+    {
+        id: 'd_cancel', roles: ['driver'], title: 'Can I cancel a trip I accepted?',
+        strong: ['cancel trip', 'cancel a trip', 'cancel the trip', 'cancel booking', 'suspended', 'suspend'],
+        keywords: ['cancel', 'penalty', 'compensation'],
+        answer: (f) => f.days > 0
+            ? `Only accept a booking when you can really pick the passenger up. If you cancel a trip after accepting it, you cannot accept bookings or go online for ${f.days} days, and the passenger is told. There is no compensation either way, because the app does not handle money. A passenger who cancels after you accepted is also suspended from booking for ${f.days} days.`
+            : 'Only accept a booking when you can really pick the passenger up. You can tap Cancel trip on the current trip, and the passenger is told. There is no compensation, because the app does not handle money.'
     },
     {
         id: 'd_complete', roles: ['driver'], title: 'How do I finish a trip?',
@@ -2297,7 +3001,7 @@ const FAQ = [
         id: 'email_code', roles: BOTH, title: 'I did not get the email code',
         strong: ['email code', 'verification code', 'verify email', 'not received', 'no email', 'resend', 'otp', '6-digit', 'did not get', 'did not receive', 'spam'],
         keywords: ['code', 'verify'],
-        answer: 'Check your spam folder, then tap Resend code. The code lasts 10 minutes and you have 5 tries. Make sure you typed your email correctly when you registered. If it still does not arrive, tell the administrator through Help & support.'
+        answer: 'Check your spam folder, then tap Resend code. The code lasts 10 minutes and you have 5 tries. Make sure you typed your email correctly when you registered. If it still does not arrive, tell the administrator through Help & support. The administrator can verify your email by hand.'
     },
     {
         id: 'delete_account', roles: BOTH, title: 'How do I delete my account?',
@@ -2310,7 +3014,7 @@ const FAQ = [
         id: 'privacy', roles: BOTH, title: 'What information do you keep?',
         strong: ['privacy', 'personal data', 'personal information', 'what data', 'my data', 'track', 'tracking'],
         keywords: ['data', 'information', 'store', 'location', 'secure', 'private', 'keep my'],
-        answer: 'Passengers: name, email, mobile number and trip records (pickup, destination, fare, rating). Drivers: also the TODA body number, plate number and face photo, and the live location while Online. Passwords are stored scrambled, so nobody can read them. You can ask for your account to be deleted any time from Profile.'
+        answer: 'Passengers: name, email, mobile number, home address, the details and photo of the valid ID (only the administrator can see them) and trip records (pickup, destination, fare, rating). Drivers: also the TODA body number, plate number and face photo, and the live location while Online. Passwords are stored scrambled, so nobody can read them. You can ask for your account to be deleted any time from Profile.'
     },
     {
         id: 'contact', roles: BOTH, title: 'How do I contact the administrator?',
@@ -2366,7 +3070,7 @@ app.get('/assistant/topics', requireAuth(), (req, res) => {
     res.status(200).json({ success: true, topics: topicsFor(req.auth.role) });
 });
 
-app.post('/assistant', requireAuth(), rateLimit('assistant', 120, 60 * 60 * 1000), (req, res) => {
+app.post('/assistant', requireAuth(), rateLimit('assistant', 120, 60 * 60 * 1000), async (req, res) => {
     const role = req.auth.role;
     const topicId = String(req.body.topic || '');
     const question = cleanText(req.body.question, 200);
@@ -2387,11 +3091,19 @@ app.post('/assistant', requireAuth(), rateLimit('assistant', 120, 60 * 60 * 1000
         });
     }
 
+    let answer;
+    try {
+        answer = await answerOf(found);
+    } catch (err) {
+        console.error('ASSISTANT ERROR:', err);
+        return res.status(500).json({ success: false, message: 'Server error.' });
+    }
+
     res.status(200).json({
         success: true,
         topic: found.id,
         handoff: false,
-        answer: found.answer,
+        answer,
         suggestions: found.hidden ? topicsFor(role).slice(0, 6) : []
     });
 });
@@ -2406,13 +3118,17 @@ app.get('/admin', (req, res) => {
 
 app.get('/admin/api/drivers', requireAdmin, async (req, res) => {
     try {
-        const { data, error } = await supabase
-            .from('drivers')
-            .select('id, full_name, email, phone, address, toda_body_number, vehicle_model, vehicle_type, vehicle_color, vehicle_ownership, lgu_license_no, plate_number, photo_status, email_verified, is_online, is_verified, verified_at, created_at')
-            .not('email', 'like', '%@' + DELETED_EMAIL_DOMAIN)
-            .order('created_at', { ascending: false });
+        const { data, error } = await driversQuery(
+            'id, email, phone, address, toda_body_number, vehicle_model, vehicle_type, vehicle_color, vehicle_ownership, lgu_license_no, plate_number, photo_status, email_verified, is_online, is_verified, verified_at, created_at',
+            (q) => q.not('email', 'like', '%@' + DELETED_EMAIL_DOMAIN).order('created_at', { ascending: false }));
 
         if (error) return res.status(400).json({ success: false, message: error.message });
+
+        // Drivers who cannot accept bookings for a few days because they cancelled an accepted trip (empty until supabase_batch9.sql is run)
+        const { data: suspRows } = await supabase
+            .from('suspensions').select('user_id, ends_at').eq('role', 'driver').is('lifted_at', null).gt('ends_at', new Date().toISOString());
+        const suspendedUntil = {};
+        for (const r of suspRows || []) if (!suspendedUntil[r.user_id] || r.ends_at > suspendedUntil[r.user_id]) suspendedUntil[r.user_id] = r.ends_at;
 
         const { data: rated } = await supabase
             .from('bookings').select('driver_id, rating').not('rating', 'is', null);
@@ -2440,6 +3156,7 @@ app.get('/admin/api/drivers', requireAdmin, async (req, res) => {
             const need = driverRequirements(d, docs);
             return {
                 ...d,
+                suspended_until: suspendedUntil[d.id] || null,
                 vehicle_photo_status: docs ? docs.vehicle_photo_status : 'NONE',
                 license_photo_status: docs ? docs.license_photo_status : 'NONE',
                 requirements_complete: need.complete,
@@ -2659,9 +3376,24 @@ app.get('/admin/api/passengers', requireAdmin, async (req, res) => {
         const openReports = {};
         for (const r of reps || []) openReports[r.passenger_id] = (openReports[r.passenger_id] || 0) + 1;
 
+        // The valid ID check and the suspensions (supabase_batch9.sql). Without it these columns stay empty and ready is false.
+        const { data: profs, error: profError } = await supabase.from('passenger_profiles').select('passenger_id, id_status, id_type');
+        const { data: suspRows, error: suspError } = await supabase
+            .from('suspensions').select('user_id, ends_at').eq('role', 'passenger').is('lifted_at', null).gt('ends_at', new Date().toISOString());
+        const profMap = Object.fromEntries((profs || []).map((x) => [x.passenger_id, x]));
+        const suspendedUntil = {};
+        for (const r of suspRows || []) if (!suspendedUntil[r.user_id] || r.ends_at > suspendedUntil[r.user_id]) suspendedUntil[r.user_id] = r.ends_at;
+
         res.status(200).json({
             success: true,
-            passengers: (data || []).map((p) => ({ ...p, open_reports: openReports[p.id] || 0 }))
+            ready: !profError && !suspError,
+            passengers: (data || []).map((p) => ({
+                ...p,
+                open_reports: openReports[p.id] || 0,
+                id_status: profError ? null : (profMap[p.id] ? profMap[p.id].id_status : 'NONE'),
+                id_type: profMap[p.id] ? profMap[p.id].id_type : null,
+                suspended_until: suspendedUntil[p.id] || null
+            }))
         });
     } catch (err) {
         res.status(500).json({ success: false, message: 'Server error.' });
@@ -2722,6 +3454,7 @@ app.delete('/admin/api/passengers/:id', requireAdmin, async (req, res) => {
             return res.status(409).json({ success: false, message: 'This passenger has trip or report records and cannot be deleted.' });
         }
         if (!data || data.length === 0) return res.status(404).json({ success: false, message: 'Passenger not found.' });
+        await supabase.from('passenger_profiles').delete().eq('passenger_id', req.params.id);
         revokedIds.add(String(req.params.id));
         logAdmin('PASSENGER_DELETED', req.params.id);
         res.status(200).json({ success: true, message: 'Passenger deleted' });
@@ -2730,15 +3463,337 @@ app.delete('/admin/api/passengers/:id', requireAdmin, async (req, res) => {
     }
 });
 
+// ---------------------------------------------------------------------------
+// Administrator: fare matrix and settings, passenger ID review, suspensions, manual email verification
+// ---------------------------------------------------------------------------
+const schemaFailure = (res, error, fallback) => {
+    const schema = isMissingSchema(error);
+    return res.status(schema ? 503 : 400).json({ success: false, message: schema ? SCHEMA_MESSAGE_9 : fallback });
+};
+
+// All the settings the administrator can change, and the built-in values they fall back to
+app.get('/admin/api/settings', requireAdmin, async (req, res) => {
+    try {
+        const s = await loadSettings(true);
+        res.status(200).json({
+            success: true,
+            ready: s.ready,
+            message: s.ready ? null : SCHEMA_MESSAGE_9,
+            settings: s.values,
+            defaults: settingDefaults(),
+            discount_percent: Math.round(FARE_DISCOUNT * 100)
+        });
+    } catch (err) {
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+app.put('/admin/api/settings', requireAdmin, async (req, res) => {
+    try {
+        const result = await saveSettings(req.body);
+        if (result.error) return res.status(result.schema ? 503 : 400).json({ success: false, message: result.error });
+        if (result.changed.length > 0) {
+            logAdmin('SETTINGS_CHANGED', result.changed.map((k) => k + ' ' + result.before[k] + ' -> ' + result.after[k]).join(', '));
+        }
+        res.status(200).json({ success: true, message: result.changed.length ? 'Saved' : 'Nothing changed', settings: result.after, changed: result.changed });
+    } catch (err) {
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+// The fare matrix: every fixed route fare, with what the passenger pays now (the fixed fare plus the fuel adjustment)
+app.get('/admin/api/fare-routes', requireAdmin, async (req, res) => {
+    try {
+        const routes = await loadRoutes(true);
+        const rules = await currentFareRules();
+        res.status(200).json({
+            success: true,
+            ready: routes.ready,
+            message: routes.ready ? null : SCHEMA_MESSAGE_9,
+            fuel_percent: rules.fuelPercent,
+            routes: routes.rows.map((r) => ({
+                id: r.id,
+                origin_name: r.origin_name,
+                destination_name: r.destination_name,
+                fare: r.fare,
+                two_way: r.two_way,
+                pays: parseFloat(fareForRoute(r.fare, rules).toFixed(2)),
+                updated_at: r.updated_at
+            }))
+        });
+    } catch (err) {
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+// Adds a fixed fare for a route, or changes it when the route is already listed
+app.post('/admin/api/fare-routes', requireAdmin, async (req, res) => {
+    try {
+        const origin = cleanText(req.body.origin_name, 100);
+        const destination = cleanText(req.body.destination_name, 100);
+        const fare = Number(req.body.fare);
+        const twoWay = req.body.two_way !== false;
+
+        if (!origin || !destination) return res.status(400).json({ success: false, message: 'Choose the pickup and the destination.' });
+        if (normName(origin) === normName(destination)) {
+            return res.status(400).json({ success: false, message: 'The pickup and the destination must be different places.' });
+        }
+        if (typeof req.body.fare === 'boolean' || req.body.fare === '' || !Number.isFinite(fare) || fare <= 0 || fare > 2000) {
+            return res.status(400).json({ success: false, message: 'The fare must be more than ₱0 and at most ₱2,000.' });
+        }
+
+        const { data: places, error: placeError } = await supabase.from('landmarks').select('name').in('name', [origin, destination]);
+        if (placeError) return res.status(400).json({ success: false, message: 'Could not check the places.' });
+        const known = (places || []).map((p) => normName(p.name));
+        if (!known.includes(normName(origin)) || !known.includes(normName(destination))) {
+            return res.status(400).json({ success: false, message: 'Choose the pickup and the destination from the list of landmarks.' });
+        }
+
+        const current = await loadRoutes(true);
+        if (!current.ready && current.missing) return res.status(503).json({ success: false, message: SCHEMA_MESSAGE_9 });
+        const existing = current.rows.find((r) => normName(r.origin_name) === normName(origin) && normName(r.destination_name) === normName(destination));
+
+        const values = { fare: Math.round(fare * 100) / 100, two_way: twoWay, updated_at: new Date().toISOString() };
+        const saved = existing
+            ? await supabase.from('fare_routes').update(values).eq('id', existing.id).select().single()
+            : await supabase.from('fare_routes').insert([{ origin_name: origin, destination_name: destination, ...values }]).select().single();
+        if (saved.error) {
+            console.error('FARE ROUTE SAVE ERROR:', saved.error.message);
+            if (saved.error.code === '23505') return res.status(409).json({ success: false, message: 'That route is already in the list.' });
+            return schemaFailure(res, saved.error, 'Could not save the route.');
+        }
+
+        routesCache = null;
+        logAdmin(existing ? 'FARE_ROUTE_CHANGED' : 'FARE_ROUTE_ADDED',
+            origin + ' -> ' + destination + ': ' + values.fare + (twoWay ? ' (both ways)' : ' (one way)') + (existing ? ' was ' + existing.fare : ''));
+        res.status(200).json({ success: true, message: existing ? 'Route fare changed' : 'Route fare added', route: saved.data });
+    } catch (err) {
+        console.error('FARE ROUTE ERROR:', err);
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+app.delete('/admin/api/fare-routes/:id', requireAdmin, async (req, res) => {
+    try {
+        if (!isUuid(req.params.id)) return res.status(404).json({ success: false, message: 'Route not found.' });
+        const { data, error } = await supabase.from('fare_routes').delete().eq('id', req.params.id).select('origin_name, destination_name, fare');
+        if (error) return schemaFailure(res, error, 'Could not remove the route.');
+        if (!data || data.length === 0) return res.status(404).json({ success: false, message: 'Route not found.' });
+        routesCache = null;
+        logAdmin('FARE_ROUTE_REMOVED', data[0].origin_name + ' -> ' + data[0].destination_name + ' (was ' + data[0].fare + ')');
+        res.status(200).json({ success: true, message: 'Route removed. That route is now priced by distance.' });
+    } catch (err) {
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+// "What would a passenger pay between these two places?" (with the fuel adjustment, and with the discount)
+app.get('/admin/api/fare-preview', requireAdmin, async (req, res) => {
+    try {
+        const origin = cleanText(req.query.origin, 100);
+        const destination = cleanText(req.query.destination, 100);
+        if (!origin || !destination || normName(origin) === normName(destination)) {
+            return res.status(400).json({ success: false, message: 'Choose two different places.' });
+        }
+        const { data: places, error } = await supabase.from('landmarks').select('*').in('name', [origin, destination]);
+        if (error) return res.status(400).json({ success: false, message: 'Could not load the places.' });
+        const from = (places || []).find((p) => normName(p.name) === normName(origin));
+        const to = (places || []).find((p) => normName(p.name) === normName(destination));
+        if (!from || !to) return res.status(400).json({ success: false, message: 'Choose the places from the list of landmarks.' });
+
+        const rules = await currentFareRules();
+        const byDistance = computeFare(from, to, false, { ...rules, routeFare: null });
+        const actual = await quoteFare(from, to, false);
+        const discounted = await quoteFare(from, to, true);
+        const fixed = (await loadRoutes()).map.get(routeKey(from.name, to.name));
+        res.status(200).json({
+            success: true,
+            distance_km: actual.distanceKm,
+            by_distance: byDistance.totalFare,
+            fixed_fare: typeof fixed === 'number' ? fixed : null,
+            fare: actual.totalFare,
+            discounted_fare: discounted.totalFare,
+            source: actual.fareSource,
+            fuel_percent: rules.fuelPercent
+        });
+    } catch (err) {
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+// A passenger's details and valid ID (with the picture), for the administrator to check
+app.get('/admin/api/passengers/:id/profile', requireAdmin, async (req, res) => {
+    try {
+        const { data: acc } = await supabase
+            .from('passengers').select('id, full_name, email, phone').eq('id', req.params.id).maybeSingle();
+        if (!acc) return res.status(404).json({ success: false, message: 'Passenger not found.' });
+
+        const { data: p, error } = await supabase
+            .from('passenger_profiles')
+            .select('address, id_type, id_number, id_name, id_photo, id_status, id_note, submitted_at, reviewed_at')
+            .eq('passenger_id', req.params.id).maybeSingle();
+        if (error) return schemaFailure(res, error, 'Could not load the details.');
+
+        res.status(200).json({
+            success: true,
+            passenger: acc,
+            profile: p || null,
+            name_matches: !!(p && p.id_name && namesMatch(p.id_name, acc.full_name)),
+            approval_required: (await loadSettings()).values.require_id_approval
+        });
+    } catch (err) {
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+// Approve or reject the valid ID. A rejected ID counts as missing again, so the passenger cannot book until a new one is sent.
+app.post('/admin/api/passengers/:id/id-review', requireAdmin, async (req, res) => {
+    try {
+        const approve = req.body.approve === true;
+        const note = approve ? null : (cleanText(req.body.note, 120) || null);
+
+        const { data: acc } = await supabase.from('passengers').select('id, full_name').eq('id', req.params.id).maybeSingle();
+        if (!acc) return res.status(404).json({ success: false, message: 'Passenger not found.' });
+
+        const prof = await loadPassengerProfile(req.params.id);
+        if (prof.error) return schemaFailure(res, prof.error, 'Could not save the review.');
+        if (!prof.row || !prof.hasPhoto) return res.status(404).json({ success: false, message: 'This passenger has not sent an ID picture yet.' });
+        if (approve && !(prof.row.id_type && prof.row.id_number && prof.row.id_name)) {
+            return res.status(409).json({ success: false, message: 'The passenger has not typed all the ID details yet.' });
+        }
+
+        const { error } = await supabase.from('passenger_profiles').update({
+            id_status: approve ? 'APPROVED' : 'REJECTED',
+            id_note: note,
+            reviewed_at: new Date().toISOString(),
+            updated_at: new Date().toISOString()
+        }).eq('passenger_id', req.params.id);
+        if (error) return schemaFailure(res, error, 'Could not save the review.');
+
+        logAdmin(approve ? 'PASSENGER_ID_APPROVED' : 'PASSENGER_ID_REJECTED', acc.full_name);
+        io.to(`passenger:${req.params.id}`).emit('profile_reviewed', { approved: approve, note });
+        res.status(200).json({ success: true, message: approve ? 'ID approved' : 'ID rejected' });
+    } catch (err) {
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+// Suspensions: the list, lifting one early, and suspending someone by hand
+app.get('/admin/api/suspensions', requireAdmin, async (req, res) => {
+    try {
+        const { data, error } = await supabase.from('suspensions').select('*').order('created_at', { ascending: false }).limit(200);
+        if (error) {
+            if (isMissingSchema(error)) return res.status(200).json({ success: true, ready: false, message: SCHEMA_MESSAGE_9, suspensions: [] });
+            return res.status(400).json({ success: false, message: 'Could not load the suspensions.' });
+        }
+
+        const rows = data || [];
+        const idsOf = (role) => [...new Set(rows.filter((r) => r.role === role).map((r) => r.user_id))];
+        const names = {};
+        for (const [role, table] of [['passenger', 'passengers'], ['driver', 'drivers']]) {
+            const ids = idsOf(role);
+            if (ids.length === 0) continue;
+            const { data: people } = await supabase.from(table).select('id, full_name, email').in('id', ids);
+            for (const person of people || []) names[person.id] = person;
+        }
+
+        const now = Date.now();
+        res.status(200).json({
+            success: true,
+            ready: true,
+            suspensions: rows.map((r) => ({
+                id: r.id,
+                role: r.role,
+                user_id: r.user_id,
+                user_name: names[r.user_id] ? names[r.user_id].full_name : 'Unknown',
+                user_email: names[r.user_id] ? names[r.user_id].email : null,
+                booking_id: r.booking_id,
+                reason: r.reason,
+                starts_at: r.starts_at,
+                ends_at: r.ends_at,
+                lifted_at: r.lifted_at,
+                status: r.lifted_at ? 'LIFTED' : new Date(r.ends_at).getTime() > now ? 'ACTIVE' : 'ENDED'
+            }))
+        });
+    } catch (err) {
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+app.post('/admin/api/suspensions/:id/lift', requireAdmin, async (req, res) => {
+    try {
+        if (!isUuid(req.params.id)) return res.status(404).json({ success: false, message: 'Suspension not found.' });
+        const { data, error } = await supabase
+            .from('suspensions').update({ lifted_at: new Date().toISOString(), lifted_by: 'admin' })
+            .eq('id', req.params.id).is('lifted_at', null).select('user_id, role');
+        if (error) return schemaFailure(res, error, 'Could not lift the suspension.');
+        if (!data || data.length === 0) return res.status(404).json({ success: false, message: 'This suspension is not active.' });
+        logAdmin('SUSPENSION_LIFTED', data[0].role + ' ' + data[0].user_id);
+        res.status(200).json({ success: true, message: 'Suspension lifted. The account can be used again.' });
+    } catch (err) {
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+app.post('/admin/api/suspensions', requireAdmin, async (req, res) => {
+    try {
+        const role = req.body.role === 'driver' ? 'driver' : req.body.role === 'passenger' ? 'passenger' : '';
+        const days = Number(req.body.days);
+        const reason = cleanText(req.body.reason, 120);
+        if (!role || !isUuid(req.body.user_id)) return res.status(400).json({ success: false, message: 'Choose the account to suspend.' });
+        if (typeof req.body.days === 'boolean' || !Number.isInteger(days) || days < 1 || days > 365) {
+            return res.status(400).json({ success: false, message: 'Days must be a whole number from 1 to 365.' });
+        }
+        const { data: acc } = await supabase.from(tableFor(role)).select('id, full_name').eq('id', req.body.user_id).maybeSingle();
+        if (!acc) return res.status(404).json({ success: false, message: 'Account not found.' });
+
+        let idKey = null;
+        if (role === 'passenger') {
+            const { data: p } = await supabase.from('passenger_profiles').select('id_key').eq('passenger_id', acc.id).maybeSingle();
+            idKey = p ? p.id_key : null;
+        }
+        const row = await addSuspension({
+            userId: acc.id, role, idKey, days,
+            reason: reason ? 'The administrator suspended this account: ' + reason : 'The administrator suspended this account.'
+        });
+        if (!row) return res.status(503).json({ success: false, message: SCHEMA_MESSAGE_9 });
+
+        if (role === 'driver') {
+            await supabase.from('drivers').update({ is_online: false }).eq('id', acc.id);
+            io.emit('driver_offline', { driverId: acc.id });
+        }
+        logAdmin('SUSPENDED_BY_ADMIN', acc.full_name + ' for ' + days + ' days' + (reason ? ': ' + reason : ''));
+        res.status(200).json({ success: true, message: acc.full_name + ' is suspended until ' + phTime(row.ends_at) + '.', suspension: row });
+    } catch (err) {
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+});
+
+// When the code email does not arrive (for example the email service has not activated the account yet), the administrator
+// can mark an email as verified by hand. The person can then log in with the password.
+const verifyEmailByAdmin = (table, label) => async (req, res) => {
+    try {
+        const { data, error } = await supabase.from(table).update({ email_verified: true }).eq('id', req.params.id).select('id, full_name');
+        if (error) return res.status(400).json({ success: false, message: 'Could not save.' });
+        if (!data || data.length === 0) return res.status(404).json({ success: false, message: 'Account not found.' });
+        logAdmin(label + '_EMAIL_VERIFIED', data[0].full_name);
+        res.status(200).json({ success: true, message: 'Email marked as verified' });
+    } catch (err) {
+        res.status(500).json({ success: false, message: 'Server error.' });
+    }
+};
+app.post('/admin/api/passengers/:id/verify-email', requireAdmin, verifyEmailByAdmin('passengers', 'PASSENGER'));
+app.post('/admin/api/drivers/:id/verify-email', requireAdmin, verifyEmailByAdmin('drivers', 'DRIVER'));
+
 // Cancel a booking that is stuck (for example a driver's phone died mid-trip)
 app.post('/admin/api/bookings/:id/cancel', requireAdmin, async (req, res) => {
     try {
-        const { data, error } = await supabase
+        const { data, error } = await markCancelled((patch) => supabase
             .from('bookings')
-            .update({ status: 'CANCELLED', cancelled_at: new Date().toISOString() })
+            .update(patch)
             .eq('id', req.params.id)
             .in('status', ['PENDING', 'ACCEPTED'])
-            .select();
+            .select(), 'ADMIN');
 
         if (error) return res.status(400).json({ success: false, message: 'Could not cancel the booking.' });
         if (!data || data.length === 0) {
@@ -2746,8 +3801,8 @@ app.post('/admin/api/bookings/:id/cancel', requireAdmin, async (req, res) => {
         }
 
         const b = data[0];
-        io.to(`booking:${b.id}`).emit('booking_cancelled', { id: b.id });
-        io.to(`passenger:${b.passenger_id}`).emit('booking_cancelled', { id: b.id });
+        io.to(`booking:${b.id}`).emit('booking_cancelled', { id: b.id, by: 'ADMIN' });
+        io.to(`passenger:${b.passenger_id}`).emit('booking_cancelled', { id: b.id, by: 'ADMIN' });
         io.to('drivers').emit('booking_taken', { id: b.id });
         logAdmin('BOOKING_CANCELLED', (b.passenger_name || '') + ': ' + (b.pickup_name || '') + ' to ' + (b.destination_name || ''));
         res.status(200).json({ success: true, message: 'Booking cancelled' });
@@ -2784,10 +3839,9 @@ app.get('/admin/api/drivers/:id/photo', requireAdmin, async (req, res) => {
 // All three pictures of a driver and the details that go with them
 app.get('/admin/api/drivers/:id/documents', requireAdmin, async (req, res) => {
     try {
-        const { data: d, error } = await supabase
-            .from('drivers')
-            .select('id, full_name, phone, address, toda_body_number, plate_number, vehicle_type, vehicle_color, vehicle_ownership, lgu_license_no, photo, photo_status')
-            .eq('id', req.params.id).maybeSingle();
+        const { data: d, error } = await driversQuery(
+            'id, phone, address, toda_body_number, plate_number, vehicle_type, vehicle_color, vehicle_ownership, lgu_license_no, photo, photo_status',
+            (q) => q.eq('id', req.params.id).maybeSingle());
         if (error) return res.status(400).json({ success: false, message: 'Could not load the documents.' });
         if (!d) return res.status(404).json({ success: false, message: 'Driver not found.' });
 
@@ -2800,6 +3854,8 @@ app.get('/admin/api/drivers/:id/documents', requireAdmin, async (req, res) => {
             success: true,
             driver: {
                 ...d,
+                lgu_license_name: d.lgu_license_name || null,
+                license_name_matches: !!(d.lgu_license_name && namesMatch(d.lgu_license_name, d.full_name)),
                 vehicle_photo: docs ? docs.vehicle_photo : null,
                 vehicle_photo_status: docs ? docs.vehicle_photo_status : 'NONE',
                 vehicle_photo_note: docs ? docs.vehicle_photo_note : null,
@@ -3214,15 +4270,15 @@ app.get('/admin/api/stats', requireAdmin, async (req, res) => {
 setInterval(async () => {
     try {
         const cutoff = new Date(Date.now() - PENDING_EXPIRY_MINUTES * 60 * 1000).toISOString();
-        const { data } = await supabase
+        const { data } = await markCancelled((patch) => supabase
             .from('bookings')
-            .update({ status: 'CANCELLED', cancelled_at: new Date().toISOString() })
+            .update(patch)
             .eq('status', 'PENDING')
             .lt('created_at', cutoff)
-            .select();
+            .select(), 'SYSTEM');
 
         for (const b of data || []) {
-            io.to(`passenger:${b.passenger_id}`).emit('booking_cancelled', { id: b.id });
+            io.to(`passenger:${b.passenger_id}`).emit('booking_cancelled', { id: b.id, by: 'SYSTEM' });
             io.to('drivers').emit('booking_taken', { id: b.id });
         }
     } catch (err) {
@@ -3278,8 +4334,12 @@ io.on('connection', (socket) => {
 
     socket.on('join_drivers', async () => {
         if (auth.role !== 'driver') return;
-        const { data: driver } = await supabase.from('drivers').select('is_verified').eq('id', auth.sub).maybeSingle();
-        if (driver && driver.is_verified) socket.join('drivers');
+        try {
+            const { data: driver } = await supabase.from('drivers').select('is_verified').eq('id', auth.sub).maybeSingle();
+            if (driver && driver.is_verified && !(await activeSuspension(auth.sub))) socket.join('drivers');
+        } catch (err) {
+            console.error('JOIN DRIVERS ERROR:', err);
+        }
     });
 
     socket.on('join_booking', async (d) => {
@@ -3334,6 +4394,7 @@ io.on('connection', (socket) => {
                 .maybeSingle();
 
             if (!driver || !driver.is_verified) return;
+            if (await activeSuspension(driver.id)) return;     // a suspended driver cannot go online
 
             socket.data.driverId = driver.id;
             socket.data.driverInfo = { fullName: driver.full_name, bodyNumber: driver.toda_body_number };
