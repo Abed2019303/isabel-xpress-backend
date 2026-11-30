@@ -88,7 +88,7 @@
   .dot { display: inline-block; width: 9px; height: 9px; border-radius: 50%; margin-right: 6px; background: #9fb0ab; }
   .dot.on { background: #1f9d6b; box-shadow: 0 0 0 3px rgba(31,157,107,.2); }
   .empty { text-align: center; color: var(--muted); padding: 32px 8px; }
-  .actions { display: flex; gap: 6px; }
+  .actions { display: flex; flex-wrap: wrap; gap: 6px; max-width: 340px; }
   .overlay { position: fixed; inset: 0; background: rgba(5,25,22,.55); backdrop-filter: blur(3px); display: flex; align-items: center; justify-content: center; padding: 16px; z-index: 10; }
   .modal { background: var(--card); border: 1px solid var(--line); border-radius: 20px; padding: 22px; width: 100%; max-width: 440px; max-height: 90vh; overflow-y: auto; box-shadow: 0 20px 50px rgba(0,0,0,.25); }
   .modal .row { display: flex; justify-content: flex-end; gap: 8px; margin-top: 18px; }
@@ -129,6 +129,19 @@
   .bubble .when { font-size: .7rem; opacity: .7; margin-top: 2px; }
   .replybox { display: flex; gap: 8px; align-items: flex-end; margin-top: 10px; }
   .replybox textarea { flex: 1; }
+  .formgrid { display: grid; grid-template-columns: repeat(auto-fit, minmax(230px, 1fr)); gap: 0 18px; }
+  .hint { color: var(--muted); font-size: .78rem; margin: 5px 0 0; line-height: 1.4; }
+  .banner { background: color-mix(in srgb, var(--danger) 10%, var(--card)); border: 1px solid var(--danger);
+            border-radius: 14px; padding: 12px 16px; margin: 12px 0; font-size: .92rem; line-height: 1.5; }
+  .banner[hidden] { display: none; }
+  .banner strong { color: var(--danger); }
+  .routeform { display: grid; grid-template-columns: repeat(auto-fit, minmax(170px, 1fr)); gap: 0 14px; align-items: end; }
+  .tryresult { margin-top: 12px; padding: 12px 16px; border-radius: 14px; background: var(--soft); font-size: .92rem; line-height: 1.6; }
+  .tryresult:empty { display: none; }
+  .idlayout { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1fr); gap: 18px; margin-top: 10px; }
+  .idlayout img { cursor: zoom-in; max-height: 320px; }
+  .idlayout .kv { grid-template-columns: 120px 1fr; }
+  @media (max-width: 700px) { .idlayout { grid-template-columns: 1fr; } }
   @media (max-width: 800px) { .support { grid-template-columns: 1fr; } }
   @media (max-width: 700px) { main { padding: 16px 14px 40px; } header { padding: 14px 16px; } }
 </style>
@@ -176,7 +189,7 @@
 
     <div id="panel-drivers" class="card" hidden>
       <h2>Drivers</h2>
-      <p class="muted">Check each driver's TODA body number against the official list, then verify. Open Documents to see the driver's address, vehicle details, photo, vehicle photo and LGU license, and approve or reject each picture; passengers only see approved photos. A driver cannot go online or accept bookings until verified and until the whole profile is complete (a rejected picture counts as missing).</p>
+      <p class="muted">Check each driver's TODA body number against the official list, then verify. Open Documents to see the driver's address, vehicle details, photo, vehicle photo and LGU license, and approve or reject each picture; passengers only see approved photos. A driver cannot go online or accept bookings until verified and until the whole profile is complete (a rejected picture counts as missing). The name written on the LGU license must be the same as the name the driver registered with; the Documents window shows both.</p>
       <div class="toolbar">
         <input id="search-drivers" type="search" placeholder="Search name, email, body or plate">
         <span class="spacer"></span>
@@ -187,7 +200,8 @@
 
     <div id="panel-passengers" class="card" hidden>
       <h2>Passengers</h2>
-      <p class="muted">Registered passengers. You can correct a name or email, or delete an account that has no trip records.</p>
+      <p class="muted">Registered passengers. Before the first booking a passenger must give a home address and a valid ID: the kind of ID, its number, the name written on it and a photo. The name on the ID must be the same as the account name. Open Review ID to see the photo next to what the passenger typed, then approve or reject it. You can also correct a name or email, verify an email by hand, suspend an account for some days, or delete an account that has no trip records.</p>
+      <p id="passengersNote" class="banner" role="alert" hidden></p>
       <div class="toolbar">
         <input id="search-passengers" type="search" placeholder="Search name or email">
         <span class="spacer"></span>
@@ -214,6 +228,68 @@
       <div class="table-wrap"><table id="bookingsTable"></table></div>
     </div>
 
+    <div id="panel-fares" class="card" hidden>
+      <h2>Fare matrix</h2>
+      <p class="muted">Change the fares here when the price of fuel changes. Every new fare estimate and booking uses these numbers right away, and the driver is shown the same fare that the passenger agreed to. A booking that is already waiting keeps the fare the passenger saw. The 20% discount for students, senior citizens and PWDs is set by law, so it is always taken off at the end.</p>
+      <div id="faresNote" class="banner" role="alert" hidden></div>
+      <div id="fareStats" class="stats" style="margin-top:12px"></div>
+
+      <h3>Fare settings</h3>
+      <div class="formgrid">
+        <div><label for="set_fare_base">Base fare for the first kilometre (₱)</label>
+          <input id="set_fare_base" type="number" min="0" max="500" step="0.5" inputmode="decimal"></div>
+        <div><label for="set_fare_per_km">Fare for each extra kilometre (₱)</label>
+          <input id="set_fare_per_km" type="number" min="0" max="200" step="0.5" inputmode="decimal"></div>
+        <div><label for="set_fare_minimum">Minimum fare (₱)</label>
+          <input id="set_fare_minimum" type="number" min="0" max="1000" step="0.5" inputmode="decimal">
+          <p class="hint">No trip costs less than this. Enter 0 for no minimum.</p></div>
+        <div><label for="set_fare_fuel_percent">Fuel adjustment (%)</label>
+          <input id="set_fare_fuel_percent" type="number" min="-50" max="200" step="0.5" inputmode="decimal">
+          <p class="hint">Use +10 when fuel gets more expensive and -10 when it gets cheaper. It is added to every fare, fixed routes too.</p></div>
+        <div><label for="set_fare_round">Round the fare up to a whole peso</label>
+          <select id="set_fare_round"><option value="false">No</option><option value="true">Yes</option></select></div>
+        <div><label for="set_fare_note">Note about the fare (120 characters)</label>
+          <input id="set_fare_note" maxlength="120" placeholder="For example: fuel price update">
+          <p class="hint">The Help chatbot repeats this note when someone asks about the fare.</p></div>
+      </div>
+      <div class="toolbar"><button id="btnSaveFare">Save fare settings</button></div>
+
+      <h3>Fixed fares for single routes</h3>
+      <p class="muted">A route in this list has a fixed fare instead of the distance fare. The fuel adjustment is added to it and the discount is taken off. Saving a route that is already listed changes its fare.</p>
+      <div class="routeform">
+        <div><label for="rt_from">From</label><select id="rt_from"></select></div>
+        <div><label for="rt_to">To</label><select id="rt_to"></select></div>
+        <div><label for="rt_fare">Fixed fare (₱)</label><input id="rt_fare" type="number" min="1" max="2000" step="0.5" inputmode="decimal"></div>
+        <div><label for="rt_two">Way back</label>
+          <select id="rt_two"><option value="true">Same fare (both ways)</option><option value="false">This direction only</option></select></div>
+        <div><button id="btnSaveRoute" style="margin-top:14px">Save route fare</button></div>
+      </div>
+      <div class="table-wrap" style="margin-top:14px"><table id="routesTable"></table></div>
+
+      <h3>Check a fare</h3>
+      <p class="muted">See what a passenger would pay between two places with the numbers above.</p>
+      <div class="routeform">
+        <div><label for="try_from">From</label><select id="try_from"></select></div>
+        <div><label for="try_to">To</label><select id="try_to"></select></div>
+        <div><button id="btnTryFare" class="neutral" style="margin-top:14px">Show the fare</button></div>
+      </div>
+      <div id="tryResult" class="tryresult" aria-live="polite"></div>
+
+      <h3>Rules against fake bookings</h3>
+      <div class="formgrid">
+        <div><label for="set_require_id_approval">The administrator approves the valid ID first</label>
+          <select id="set_require_id_approval">
+            <option value="true">Yes, approve each ID before the passenger can book</option>
+            <option value="false">No, the passenger can book after sending the details</option>
+          </select>
+          <p class="hint">With "No", an ID that you reject later still stops the passenger from booking.</p></div>
+        <div><label for="set_suspension_days">Days of suspension after cancelling a trip that was on the way</label>
+          <input id="set_suspension_days" type="number" min="0" max="365" step="1" inputmode="numeric">
+          <p class="hint">For a passenger who cancels after a driver accepted, and for a driver who cancels after accepting. Enter 0 to switch it off. There is no compensation.</p></div>
+      </div>
+      <div class="toolbar"><button id="btnSaveRules">Save rules</button></div>
+    </div>
+
     <div id="panel-reports" class="card" hidden>
       <h2>Reports</h2>
       <p class="muted">Reports from passengers about a driver, and from drivers about a passenger. Only the administrator can see them; the person who is reported is never shown a report or told who made it. Review each one, then mark it resolved. Suspend a driver from the Drivers tab if needed.</p>
@@ -223,6 +299,26 @@
         <button id="csv-reports" class="neutral small">Export CSV</button>
       </div>
       <div class="table-wrap"><table id="reportsTable"></table></div>
+    </div>
+
+    <div id="panel-suspensions" class="card" hidden>
+      <h2>Suspensions</h2>
+      <p class="muted">A passenger who cancels a booking after a driver accepted it cannot book for a few days. A driver who cancels a trip after accepting it cannot go online or accept bookings for the same time. There is no compensation. The person can still log in. Lift a suspension early if it was a mistake, or suspend an account yourself. The number of days is set in the Fare matrix tab.</p>
+      <div id="suspensionsNote" class="banner" role="alert" hidden></div>
+      <div class="toolbar">
+        <input id="search-suspensions" type="search" placeholder="Search name, email or reason">
+        <label for="suspFilter" style="margin:0">Show</label>
+        <select id="suspFilter">
+          <option value="ACTIVE">Active now</option>
+          <option value="ALL">All</option>
+          <option value="ENDED">Ended</option>
+          <option value="LIFTED">Lifted</option>
+        </select>
+        <span class="spacer"></span>
+        <button id="btnSuspendAccount" class="neutral small">Suspend an account</button>
+        <button id="csv-suspensions" class="neutral small">Export CSV</button>
+      </div>
+      <div class="table-wrap"><table id="suspensionsTable"></table></div>
     </div>
 
     <div id="panel-announcements" class="card" hidden>
@@ -290,6 +386,11 @@
   let adminKey = sessionStorage.getItem('adminKey') || '';
   let drivers = [], passengers = [], bookings = [], reports = [], announcements = [], logs = [], stats = null;
   let deletions = [], threads = [], threadMessages = [];
+  let settings = null, settingsReady = true, settingsProblem = '';
+  let fareRoutes = [], routesReady = true, routesProblem = '', fuelPercent = 0;
+  let suspensions = [], suspensionsReady = true, suspensionsProblem = '';
+  let landmarks = [], passengersReady = true;
+  let fareFormDirty = false, rulesFormDirty = false, landmarkKey = '';
   let selectedThread = null;
   let seenCounts = null;            // pending deletions and unread messages at the last refresh
   let timer = null;
@@ -297,8 +398,8 @@
 
   const TABS = [
     ['dashboard', 'Dashboard'], ['drivers', 'Drivers'], ['passengers', 'Passengers'],
-    ['bookings', 'Bookings'], ['reports', 'Reports'], ['deletions', 'Deletion requests'],
-    ['support', 'Support chat'], ['announcements', 'Announcements'], ['activity', 'Activity']
+    ['bookings', 'Bookings'], ['fares', 'Fare matrix'], ['reports', 'Reports'], ['suspensions', 'Suspensions'],
+    ['deletions', 'Deletion requests'], ['support', 'Support chat'], ['announcements', 'Announcements'], ['activity', 'Activity']
   ];
 
   // Builds elements with textContent only, so database text can never inject HTML
@@ -377,10 +478,12 @@
       // Opening a conversation marks it as read, so it is loaded first and the counts come out right
       if (currentTab === 'support' && selectedThread) await loadThread(true);
 
-      const [d, b, r, p, a, l, s, del, sup] = await Promise.all([
+      const [d, b, r, p, a, l, s, del, sup, set, rts, sus, lm] = await Promise.all([
         api('/admin/api/drivers'), api('/admin/api/bookings'), api('/admin/api/reports'),
         api('/admin/api/passengers'), api('/admin/api/announcements'), api('/admin/api/logs'),
-        api('/admin/api/stats'), optional('/admin/api/deletion-requests'), optional('/admin/api/support/threads')
+        api('/admin/api/stats'), optional('/admin/api/deletion-requests'), optional('/admin/api/support/threads'),
+        optional('/admin/api/settings'), optional('/admin/api/fare-routes'), optional('/admin/api/suspensions'),
+        landmarks.length ? Promise.resolve(null) : optional('/landmarks')
       ]);
       drivers = d.drivers || [];
       bookings = b.bookings || [];
@@ -391,6 +494,18 @@
       stats = s;
       deletions = del.requests || [];
       threads = sup.threads || [];
+      passengersReady = p.ready !== false;
+      settings = set.settings || settings;
+      settingsReady = !set.failed && set.ready !== false;
+      settingsProblem = set.failed || set.message || '';
+      fareRoutes = rts.routes || [];
+      routesReady = !rts.failed && rts.ready !== false;
+      routesProblem = rts.failed || rts.message || '';
+      fuelPercent = rts.fuel_percent || 0;
+      suspensions = sus.suspensions || [];
+      suspensionsReady = !sus.failed && sus.ready !== false;
+      suspensionsProblem = sus.failed || sus.message || '';
+      if (Array.isArray(lm)) landmarks = lm;
       $('deletionsNote').textContent = del.failed ? 'Could not load the requests: ' + del.failed : '';
       $('supportNote').textContent = sup.failed ? 'Could not load the messages: ' + sup.failed : '';
       showApp();
@@ -410,21 +525,24 @@
 
   function renderAll() {
     renderStats(); renderTabs(); renderDashboard(); renderDrivers(); renderPassengers();
-    renderBookings(); renderReports(); renderDeletions(); renderSupport(); renderAnnouncements(); renderActivity();
+    renderBookings(); renderFares(); renderReports(); renderSuspensions(); renderDeletions(); renderSupport(); renderAnnouncements(); renderActivity();
   }
 
   const pendingDeletions = () => deletions.filter((x) => x.status === 'PENDING').length;
   const unreadMessages = () => threads.reduce((sum, t) => sum + (t.unread || 0), 0);
+  const idsToReview = () => passengers.filter((x) => x.id_status === 'PENDING').length;
+  const activeSuspensions = () => suspensions.filter((x) => x.status === 'ACTIVE').length;
 
   // A notice for the administrator: a message pops up when something new arrives, and the tab title shows the total
   function announceNew() {
-    const now = { del: pendingDeletions(), msg: unreadMessages() };
+    const now = { del: pendingDeletions(), msg: unreadMessages(), ids: idsToReview() };
     if (seenCounts) {
       if (now.del > seenCounts.del) toast('New account deletion request');
       else if (now.msg > seenCounts.msg) toast('New message in Support chat');
+      else if (now.ids > seenCounts.ids) toast('A passenger sent a valid ID to review');
     }
     seenCounts = now;
-    const total = now.del + now.msg;
+    const total = now.del + now.msg + now.ids;
     document.title = (total ? '(' + total + ') ' : '') + 'Isabel-Xpress Admin';
   }
 
@@ -503,6 +621,8 @@
       ['Trips in progress', count((x) => x.status === 'ACCEPTED', bookings)],
       ['Completed trips', count((x) => x.status === 'COMPLETED', bookings)],
       ['Open reports', count((x) => x.status === 'OPEN', reports)],
+      ['IDs to review', idsToReview()],
+      ['Suspended now', activeSuspensions()],
       ['Deletion requests', pendingDeletions()],
       ['Unread messages', unreadMessages()]
     ];
@@ -631,7 +751,11 @@
       h('div', { class: 'kv' },
         kv('Mobile number', info.phone), kv('Home address', info.address), kv('TODA body number', info.toda_body_number),
         kv('Kind and color of vehicle', vehicleText(info)), kv('Plate number', info.plate_number),
-        kv('Owner or renting', ownershipText(info.vehicle_ownership)), kv('LGU license number', info.lgu_license_no)),
+        kv('Owner or renting', ownershipText(info.vehicle_ownership)), kv('LGU license number', info.lgu_license_no),
+        kv('Registered name', info.full_name),
+        kv('Name on the LGU license', info.lgu_license_name
+          ? [info.lgu_license_name, ' ', info.license_name_matches ? badge('Same as the registered name', 'b-ok') : badge('Different from the registered name', 'b-warn')]
+          : null)),
       h('div', { class: 'docs' },
         card('Photo of the driver', 'photo', info.photo, info.photo_status, null),
         card('Photo of the vehicle', 'vehicle', info.vehicle_photo, info.vehicle_photo_status, info.vehicle_photo_note),
@@ -641,7 +765,7 @@
   }
 
   const driverRows = () => drivers.filter((d) =>
-    contains([d.full_name, d.email, d.phone, d.toda_body_number, d.plate_number, d.vehicle_model, d.vehicle_type, d.vehicle_color, d.address, d.lgu_license_no], val('search-drivers')));
+    contains([d.full_name, d.email, d.phone, d.toda_body_number, d.plate_number, d.vehicle_model, d.vehicle_type, d.vehicle_color, d.address, d.lgu_license_no, d.lgu_license_name], val('search-drivers')));
 
   function photoBadge(s) {
     if (s === 'APPROVED') return badge('Approved', 'b-ok');
@@ -667,7 +791,8 @@
       h('td', null, d.plate_number || '-'),
       h('td', null, vehicleText(d) || d.vehicle_model || '-',
         d.vehicle_ownership === 'OWNER' ? [' ', badge('Owner', 'b-info')] : d.vehicle_ownership === 'RENTING' ? [' ', badge('Renting', 'b-gray')] : null),
-      h('td', null, d.is_verified ? badge('Verified', 'b-ok') : badge('Pending', 'b-warn')),
+      h('td', null, d.is_verified ? badge('Verified', 'b-ok') : badge('Pending', 'b-warn'),
+        d.suspended_until ? [' ', badge('Suspended until ' + fmtDate(d.suspended_until), 'b-warn')] : null),
       h('td', null, d.requirements_complete
         ? badge('Complete (100%)', 'b-ok')
         : h('span', { class: 'badge b-warn', title: 'Missing: ' + (d.requirements_missing || []).join(', ') },
@@ -681,6 +806,7 @@
           ? h('button', { class: 'small danger', onclick: () => setVerified(d, false) }, 'Suspend')
           : h('button', { class: 'small', onclick: () => setVerified(d, true) }, 'Verify'),
         h('button', { class: 'small neutral', onclick: () => reviewDocuments(d) }, 'Documents'),
+        d.email_verified === false ? h('button', { class: 'small neutral', onclick: () => verifyEmail('drivers', d) }, 'Verify email') : null,
         h('button', { class: 'small neutral', onclick: () => editDriver(d) }, 'Edit'),
         h('button', { class: 'small danger', onclick: () => deleteDriver(d) }, 'Delete')))));
 
@@ -707,20 +833,105 @@
     } catch (e) { toast(e.message); }
   }
 
-  const passengerRows = () => passengers.filter((p) => contains([p.full_name, p.email, p.phone], val('search-passengers')));
+  const passengerRows = () => passengers.filter((p) => contains([p.full_name, p.email, p.phone, p.id_type], val('search-passengers')));
+
+  function idBadge(status) {
+    if (status === 'APPROVED') return badge('ID approved', 'b-ok');
+    if (status === 'PENDING') return badge('ID to review', 'b-warn');
+    if (status === 'REJECTED') return badge('ID rejected', 'b-gray');
+    if (status === 'NONE') return badge('No ID yet', 'b-gray');
+    return '-';
+  }
+
+  // The typed details of the passenger next to the picture of the ID, to approve or reject
+  async function reviewPassengerId(p) {
+    let info;
+    try { info = await api('/admin/api/passengers/' + encodeURIComponent(p.id) + '/profile'); }
+    catch (e) { toast(e.message); return; }
+
+    const pr = info.profile;
+    const overlay = h('div', { class: 'overlay' });
+    const close = () => overlay.remove();
+    const picture = pr && isJpeg(pr.id_photo) ? pr.id_photo : null;
+
+    const decide = async (approve) => {
+      let note = '';
+      if (approve && !info.name_matches && !confirm('The name on the ID is different from the account name. Approve this ID anyway?')) return;
+      if (!approve) {
+        note = prompt('Why is this ID rejected? The passenger will read it (120 characters max). You can leave it empty.');
+        if (note === null) return;
+        note = note.trim().slice(0, 120);
+      }
+      try {
+        await send('POST', '/admin/api/passengers/' + encodeURIComponent(p.id) + '/id-review', { approve, note });
+        toast(approve ? 'ID approved' : 'ID rejected'); close(); loadAll();
+      } catch (e) { toast(e.message); }
+    };
+
+    const kv = (k, v) => [h('div', { class: 'muted' }, k), h('div', { style: 'white-space:normal;word-break:break-word' }, v || '-')];
+    const body = !pr
+      ? h('p', { class: 'empty' }, 'This passenger has not sent any details yet.')
+      : h('div', { class: 'idlayout' },
+          h('div', { class: 'kv' },
+            kv('Account name', info.passenger.full_name),
+            kv('Name on the ID', pr.id_name
+              ? [pr.id_name, ' ', info.name_matches ? badge('Same as the account', 'b-ok') : badge('Different from the account', 'b-warn')]
+              : null),
+            kv('Type of ID', pr.id_type), kv('ID number', pr.id_number), kv('Home address', pr.address),
+            kv('Mobile number', info.passenger.phone), kv('Email', info.passenger.email),
+            kv('Sent', pr.submitted_at ? fmtDate(pr.submitted_at) : null),
+            kv('Status', [idBadge(pr.id_status || 'NONE'), pr.id_status === 'REJECTED' && pr.id_note ? ' ' + pr.id_note : null])),
+          h('div', null, picture
+            ? h('img', { src: picture, alt: 'Valid ID', title: 'Click to enlarge', onclick: () => zoom(picture, 'Valid ID of ' + info.passenger.full_name) })
+            : h('p', { class: 'empty' }, 'No picture sent yet.')));
+
+    overlay.append(h('div', { class: 'modal wide' },
+      h('h2', null, 'Valid ID of ' + info.passenger.full_name),
+      info.approval_required === false
+        ? h('p', { class: 'muted small' }, 'ID approval is switched off in the Fare matrix tab, so this passenger can already book. You can still reject an ID that does not match.')
+        : null,
+      body,
+      h('div', { class: 'row' },
+        h('button', { class: 'neutral', onclick: close }, 'Close'),
+        picture ? h('button', { class: 'danger', onclick: () => decide(false) }, 'Reject') : null,
+        picture ? h('button', { onclick: () => decide(true) }, 'Approve') : null)));
+    document.body.append(overlay);
+  }
+
+  // The code that Brevo should have sent never arrived: the administrator marks the email as verified by hand
+  async function verifyEmail(kind, person) {
+    if (!confirm('Mark the email of ' + person.full_name + ' (' + person.email + ') as verified?\n\nDo this only when you know that the address belongs to this person.')) return;
+    try {
+      const res = await send('POST', '/admin/api/' + kind + '/' + encodeURIComponent(person.id) + '/verify-email', {});
+      toast(res.message || 'Email verified'); loadAll();
+    } catch (e) { toast(e.message); }
+  }
 
   function renderPassengers() {
-    const head = h('thead', null, h('tr', null, ['Name', 'Email', 'Mobile', 'Reports', 'Registered', ''].map((t) => h('th', null, t))));
+    const note = $('passengersNote');
+    note.hidden = passengersReady;
+    note.replaceChildren(...(passengersReady ? [] : [
+      h('strong', null, 'The database update is missing. '),
+      'Run supabase_batch9.sql in the Supabase SQL Editor, then press Refresh. Until then nobody can book, because the valid ID cannot be checked.']));
+
+    const head = h('thead', null, h('tr', null,
+      ['Name', 'Email', 'Mobile', 'Valid ID', 'Suspended', 'Reports', 'Registered', ''].map((t) => h('th', null, t))));
     const rows = passengerRows().map((p) => h('tr', null,
       h('td', null, p.full_name),
       h('td', null, p.email, p.email_verified === false ? [' ', badge('email not verified', 'b-warn')] : null),
       h('td', null, p.phone || '-'),
+      h('td', null, idBadge(p.id_status), p.id_type ? h('div', { class: 'muted small' }, p.id_type) : null),
+      h('td', null, p.suspended_until ? badge('Until ' + fmtDate(p.suspended_until), 'b-warn') : '-'),
       h('td', null, p.open_reports ? badge(p.open_reports + ' open', 'b-warn') : '-'),
       h('td', null, fmtDate(p.created_at)),
       h('td', null, h('div', { class: 'actions' },
+        p.id_status && p.id_status !== 'NONE'
+          ? h('button', { class: 'small', onclick: () => reviewPassengerId(p) }, p.id_status === 'PENDING' ? 'Review ID' : 'View ID') : null,
+        p.email_verified === false ? h('button', { class: 'small neutral', onclick: () => verifyEmail('passengers', p) }, 'Verify email') : null,
+        h('button', { class: 'small neutral', onclick: () => openSuspendForm('passenger', p.id) }, 'Suspend'),
         h('button', { class: 'small neutral', onclick: () => editPassenger(p) }, 'Edit'),
         h('button', { class: 'small danger', onclick: () => deletePassenger(p) }, 'Delete')))));
-    $('passengersTable').replaceChildren(head, rows.length ? h('tbody', null, rows) : emptyRow(6, 'No passengers found.'));
+    $('passengersTable').replaceChildren(head, rows.length ? h('tbody', null, rows) : emptyRow(8, 'No passengers found.'));
   }
 
   // ---------------------------------------------------------------- bookings
@@ -738,9 +949,12 @@
       contains([b.passenger_name, b.driver_name, b.pickup_name, b.destination_name, b.driver_body_number], val('search-bookings')));
   };
 
+  const cancelledBy = (b) => (b.status !== 'CANCELLED' ? '' :
+    ({ PASSENGER: 'Passenger', DRIVER: 'Driver', ADMIN: 'Administrator', SYSTEM: 'Nobody accepted it' }[b.cancelled_by] || ''));
+
   function renderBookings() {
     const head = h('thead', null, h('tr', null,
-      ['Created', 'Passenger', 'Pickup', 'Destination', 'Fare', 'Status', 'Driver', 'Rating', 'Completed', '']
+      ['Created', 'Passenger', 'Pickup', 'Destination', 'Fare', 'Status', 'Cancelled by', 'Driver', 'Rating', 'Completed', '']
         .map((t) => h('th', null, t))));
 
     const rows = bookingRows().map((b) => h('tr', null,
@@ -750,13 +964,220 @@
       h('td', null, b.destination_name || '-'),
       h('td', null, fmtFare(b.fare)),
       h('td', null, statusBadge(b.status)),
+      h('td', null, cancelledBy(b) || '-'),
       h('td', null, b.driver_name ? b.driver_name + ' (#' + (b.driver_body_number || '-') + ')' : '-'),
       h('td', null, b.rating ? b.rating + ' / 5' + (b.rating_satisfied === true ? ' (satisfied)' : b.rating_satisfied === false ? ' (not satisfied)' : '') : '-'),
       h('td', null, fmtDate(b.completed_at)),
       h('td', null, (b.status === 'PENDING' || b.status === 'ACCEPTED')
         ? h('button', { class: 'small danger', onclick: () => cancelBooking(b) }, 'Cancel') : null)));
 
-    $('bookingsTable').replaceChildren(head, rows.length ? h('tbody', null, rows) : emptyRow(10, 'No bookings found.'));
+    $('bookingsTable').replaceChildren(head, rows.length ? h('tbody', null, rows) : emptyRow(11, 'No bookings found.'));
+  }
+
+  // ---------------------------------------------------------------- fare matrix and rules
+  const FARE_KEYS = ['fare_base', 'fare_per_km', 'fare_minimum', 'fare_fuel_percent', 'fare_round', 'fare_note'];
+  const RULE_KEYS = ['require_id_approval', 'suspension_days'];
+  const signed = (n) => (n > 0 ? '+' : '') + n;
+
+  // The form shows what is saved. A form that the administrator is typing in is never overwritten by the 15-second refresh.
+  function fillSettings(keys, dirty) {
+    if (!settings || dirty) return;
+    for (const k of keys) {
+      const el = $('set_' + k);
+      if (el) el.value = settings[k] === undefined || settings[k] === null ? '' : String(settings[k]);
+    }
+  }
+
+  // The lists of places are rebuilt only when the landmarks change, so a choice that was made is kept
+  function fillLandmarks() {
+    const names = landmarks.map((l) => l.name).filter(Boolean).sort((a, b) => a.localeCompare(b));
+    const key = names.join('|');
+    if (key === landmarkKey) return;
+    landmarkKey = key;
+    for (const id of ['rt_from', 'rt_to', 'try_from', 'try_to']) {
+      const sel = $(id);
+      const keep = sel.value;
+      sel.replaceChildren(h('option', { value: '' }, 'Choose a place'), ...names.map((n) => h('option', { value: n }, n)));
+      if (names.includes(keep)) sel.value = keep;
+    }
+  }
+
+  function renderFares() {
+    const missing = [settingsProblem, routesProblem].some((m) => /supabase_batch9\.sql/.test(m || ''));
+    const failed = [settingsProblem, routesProblem].find((m) => m && !/supabase_batch9\.sql/.test(m));
+    const note = $('faresNote');
+    note.hidden = !(missing || failed);
+    note.replaceChildren(...(missing
+      ? [h('strong', null, 'The database update is missing. '),
+         'Run supabase_batch9.sql in the Supabase SQL Editor, then press Refresh. Until then every fare uses the built-in numbers (₱15.00 for the first kilometre, ₱8.00 for each extra kilometre) and nothing on this page can be saved.']
+      : failed ? [h('strong', null, 'Could not load the fare settings. '), failed] : []));
+
+    $('btnSaveFare').disabled = !settingsReady || !settings;
+    $('btnSaveRules').disabled = !settingsReady || !settings;
+    $('btnSaveRoute').disabled = !routesReady;
+
+    if (settings) {
+      const stat = (l, n) => h('div', { class: 'stat' }, h('div', { class: 'n' }, n), h('div', { class: 'l' }, l));
+      $('fareStats').replaceChildren(
+        stat('Base fare (first km)', fmtFare(settings.fare_base)),
+        stat('Each extra km', fmtFare(settings.fare_per_km)),
+        stat('Fuel adjustment', signed(settings.fare_fuel_percent) + '%'),
+        stat('Minimum fare', settings.fare_minimum > 0 ? fmtFare(settings.fare_minimum) : 'None'),
+        stat('Fixed routes', String(fareRoutes.length)));
+    }
+    fillSettings(FARE_KEYS, fareFormDirty);
+    fillSettings(RULE_KEYS, rulesFormDirty);
+    fillLandmarks();
+
+    const head = h('thead', null, h('tr', null,
+      ['From', 'To', 'Way back', 'Fixed fare', 'Passenger pays now', 'Changed', ''].map((t) => h('th', null, t))));
+    const rows = fareRoutes.map((r) => h('tr', null,
+      h('td', null, r.origin_name), h('td', null, r.destination_name),
+      h('td', null, r.two_way ? 'Same fare' : 'This direction only'),
+      h('td', null, fmtFare(r.fare)),
+      h('td', null, fmtFare(r.pays), fuelPercent ? h('span', { class: 'muted small' }, ' (with ' + signed(fuelPercent) + '% fuel)') : null),
+      h('td', null, fmtDate(r.updated_at)),
+      h('td', null, h('div', { class: 'actions' },
+        h('button', { class: 'small neutral', onclick: () => editRoute(r) }, 'Change'),
+        h('button', { class: 'small danger', onclick: () => deleteRoute(r) }, 'Remove')))));
+    $('routesTable').replaceChildren(head, rows.length ? h('tbody', null, rows) : emptyRow(7, 'No fixed fares yet. Every route is priced by distance.'));
+  }
+
+  async function saveSettingsForm(keys, button, doneText) {
+    const body = {};
+    for (const k of keys) body[k] = $('set_' + k).value;
+    button.disabled = true;
+    try {
+      const res = await send('PUT', '/admin/api/settings', body);
+      toast(res.changed && res.changed.length ? doneText : 'Nothing changed');
+      fareFormDirty = false; rulesFormDirty = false;
+      await loadAll();
+    } catch (e) { toast(e.message); }
+    button.disabled = false;
+  }
+
+  async function saveRoute() {
+    const body = { origin_name: $('rt_from').value, destination_name: $('rt_to').value, fare: $('rt_fare').value, two_way: $('rt_two').value === 'true' };
+    if (!body.origin_name || !body.destination_name) { toast('Choose the pickup and the destination.'); return; }
+    $('btnSaveRoute').disabled = true;
+    try {
+      const res = await send('POST', '/admin/api/fare-routes', body);
+      toast(res.message); $('rt_fare').value = '';
+      await loadAll();
+    } catch (e) { toast(e.message); }
+    $('btnSaveRoute').disabled = !routesReady;
+  }
+
+  function editRoute(r) {
+    $('rt_from').value = r.origin_name;
+    $('rt_to').value = r.destination_name;
+    $('rt_fare').value = String(r.fare);
+    $('rt_two').value = r.two_way ? 'true' : 'false';
+    $('rt_fare').focus();
+    $('rt_fare').scrollIntoView({ block: 'center', behavior: 'smooth' });
+  }
+
+  async function deleteRoute(r) {
+    if (!confirm('Remove the fixed fare of ' + r.origin_name + ' to ' + r.destination_name + '? That route is then priced by distance.')) return;
+    try {
+      const res = await send('DELETE', '/admin/api/fare-routes/' + encodeURIComponent(r.id));
+      toast(res.message); loadAll();
+    } catch (e) { toast(e.message); }
+  }
+
+  async function tryFare() {
+    const from = $('try_from').value, to = $('try_to').value;
+    if (!from || !to) { toast('Choose the pickup and the destination.'); return; }
+    const out = $('tryResult');
+    try {
+      const r = await api('/admin/api/fare-preview?origin=' + encodeURIComponent(from) + '&destination=' + encodeURIComponent(to));
+      const fuel = r.fuel_percent ? ' with the ' + signed(r.fuel_percent) + '% fuel adjustment' : '';
+      out.replaceChildren(
+        h('div', null, h('strong', null, 'A passenger pays ' + fmtFare(r.fare)), ' for ' + from + ' to ' + to + ' (' + Number(r.distance_km).toFixed(2) + ' km).'),
+        h('div', { class: 'muted' }, r.source === 'route'
+          ? 'This is the fixed fare of the route (' + fmtFare(r.fixed_fare) + ')' + fuel + '. By distance it would be ' + fmtFare(r.by_distance) + '.'
+          : 'This is the distance fare' + fuel + '. This route has no fixed fare.'),
+        h('div', { class: 'muted' }, 'With the student, senior citizen or PWD discount: ' + fmtFare(r.discounted_fare) + '.'));
+    } catch (e) { out.replaceChildren(h('span', { class: 'error' }, e.message)); }
+  }
+
+  // ---------------------------------------------------------------- suspensions
+  function suspensionBadge(status) {
+    const map = { ACTIVE: ['Active', 'b-warn'], ENDED: ['Ended', 'b-gray'], LIFTED: ['Lifted', 'b-info'] };
+    const m = map[status] || [status || '-', 'b-gray'];
+    return badge(m[0], m[1]);
+  }
+
+  async function liftSuspension(s2) {
+    if (!confirm('Lift the suspension of ' + s2.user_name + '? The account can ' + (s2.role === 'driver' ? 'accept bookings' : 'book') + ' again right away.')) return;
+    try {
+      const res = await send('POST', '/admin/api/suspensions/' + encodeURIComponent(s2.id) + '/lift', {});
+      toast(res.message); loadAll();
+    } catch (e) { toast(e.message); }
+  }
+
+  // Suspends a passenger or a driver for some days. role and userId can be given to start with that person chosen.
+  function openSuspendForm(role, userId) {
+    const overlay = h('div', { class: 'overlay' });
+    const close = () => overlay.remove();
+    const err = h('p', { class: 'error', role: 'alert' });
+    const roleSel = h('select', { id: 'sus_role' }, h('option', { value: 'passenger' }, 'Passenger'), h('option', { value: 'driver' }, 'Driver'));
+    const who = h('select', { id: 'sus_who' });
+    const days = h('input', { id: 'sus_days', type: 'number', min: '1', max: '365', step: '1' });
+    const reason = h('input', { id: 'sus_reason', maxlength: '120', placeholder: 'For example: many fake bookings' });
+    const fillWho = () => {
+      const list = (roleSel.value === 'driver' ? drivers : passengers).slice()
+        .sort((a, b) => String(a.full_name).localeCompare(String(b.full_name)));
+      who.replaceChildren(...list.map((x) => h('option', { value: x.id }, x.full_name + ' (' + x.email + ')')));
+    };
+    roleSel.value = role || 'passenger';
+    fillWho();
+    if (userId) who.value = userId;
+    roleSel.addEventListener('change', fillWho);
+    days.value = String(settings && settings.suspension_days > 0 ? settings.suspension_days : 3);
+    const save = h('button', { onclick: async () => {
+      save.disabled = true; err.textContent = '';
+      try {
+        const res = await send('POST', '/admin/api/suspensions', { role: roleSel.value, user_id: who.value, days: Number(days.value), reason: reason.value });
+        toast(res.message); close(); loadAll();
+      } catch (e) { err.textContent = e.message; save.disabled = false; }
+    } }, 'Suspend');
+    overlay.append(h('div', { class: 'modal' },
+      h('h2', null, 'Suspend an account'),
+      h('p', { class: 'muted' }, 'The person can still log in, but a passenger cannot book and a driver cannot go online or accept bookings until the days are over. You can lift it early in the Suspensions tab.'),
+      h('label', { for: 'sus_role' }, 'Account type'), roleSel,
+      h('label', { for: 'sus_who' }, 'Person'), who,
+      h('label', { for: 'sus_days' }, 'Days (1 to 365)'), days,
+      h('label', { for: 'sus_reason' }, 'Reason (the person will read it, 120 characters max)'), reason,
+      err,
+      h('div', { class: 'row' }, h('button', { class: 'neutral', onclick: close }, 'Cancel'), save)));
+    document.body.append(overlay);
+  }
+
+  const suspensionRows = () => {
+    const f = $('suspFilter').value;
+    return suspensions.filter((x) => (f === 'ALL' || x.status === f) &&
+      contains([x.user_name, x.user_email, x.reason, x.role], val('search-suspensions')));
+  };
+
+  function renderSuspensions() {
+    const note = $('suspensionsNote');
+    const problem = !suspensionsReady && suspensionsProblem;
+    note.hidden = !problem;
+    note.replaceChildren(...(!problem ? [] : /supabase_batch9\.sql/.test(suspensionsProblem)
+      ? [h('strong', null, 'The database update is missing. '), 'Run supabase_batch9.sql in the Supabase SQL Editor, then press Refresh. Until then nobody is suspended.']
+      : [h('strong', null, 'Could not load the suspensions. '), suspensionsProblem]));
+
+    const head = h('thead', null, h('tr', null, ['Person', 'Email', 'Why', 'From', 'Until', 'Status', ''].map((t) => h('th', null, t))));
+    const rows = suspensionRows().map((x) => h('tr', null,
+      h('td', null, x.user_name + ' ', badge(roleLabel(x.role), 'b-info')),
+      h('td', null, x.user_email || '-'),
+      h('td', { style: 'white-space:normal;min-width:200px' }, x.reason || '-'),
+      h('td', null, fmtDate(x.starts_at)),
+      h('td', null, fmtDate(x.ends_at)),
+      h('td', null, suspensionBadge(x.status)),
+      h('td', null, x.status === 'ACTIVE' ? h('button', { class: 'small', onclick: () => liftSuspension(x) }, 'Lift') : null)));
+    $('suspensionsTable').replaceChildren(head, rows.length ? h('tbody', null, rows) : emptyRow(7, 'Nobody is suspended.'));
   }
 
   // ---------------------------------------------------------------- reports
@@ -961,7 +1382,8 @@
   // ---------------------------------------------------------------- tabs and wiring
   // The tab buttons show how many requests or messages are waiting
   function tabLabel(id, label) {
-    const n = id === 'deletions' ? pendingDeletions() : id === 'support' ? unreadMessages() : 0;
+    const n = id === 'deletions' ? pendingDeletions() : id === 'support' ? unreadMessages()
+      : id === 'passengers' ? idsToReview() : id === 'suspensions' ? activeSuspensions() : 0;
     return n ? label + ' (' + n + ')' : label;
   }
 
@@ -1002,6 +1424,15 @@
   $('search-reports').addEventListener('input', renderReports);
   $('search-activity').addEventListener('input', renderActivity);
   $('statusFilter').addEventListener('change', renderBookings);
+  $('search-suspensions').addEventListener('input', renderSuspensions);
+  $('suspFilter').addEventListener('change', renderSuspensions);
+  $('btnSuspendAccount').addEventListener('click', () => openSuspendForm('passenger'));
+  $('btnSaveFare').addEventListener('click', () => saveSettingsForm(FARE_KEYS, $('btnSaveFare'), 'Saved. Every new fare uses these numbers now.'));
+  $('btnSaveRules').addEventListener('click', () => saveSettingsForm(RULE_KEYS, $('btnSaveRules'), 'Saved.'));
+  $('btnSaveRoute').addEventListener('click', saveRoute);
+  $('btnTryFare').addEventListener('click', tryFare);
+  for (const k of FARE_KEYS) $('set_' + k).addEventListener('input', () => { fareFormDirty = true; });
+  for (const k of RULE_KEYS) $('set_' + k).addEventListener('input', () => { rulesFormDirty = true; });
   $('search-deletions').addEventListener('input', renderDeletions);
   $('deletionFilter').addEventListener('change', renderDeletions);
   $('btnReply').addEventListener('click', sendReply);
@@ -1013,6 +1444,7 @@
     ['Name', (d) => d.full_name], ['Email', (d) => d.email], ['Mobile', (d) => d.phone], ['Body number', (d) => d.toda_body_number],
     ['Plate', (d) => d.plate_number], ['Vehicle kind', (d) => d.vehicle_type], ['Vehicle color', (d) => d.vehicle_color],
     ['Owner or renting', (d) => d.vehicle_ownership], ['Address', (d) => d.address], ['LGU license number', (d) => d.lgu_license_no],
+    ['Name on the LGU license', (d) => d.lgu_license_name], ['Email verified', (d) => d.email_verified === false ? 'No' : 'Yes'], ['Suspended until', (d) => d.suspended_until],
     ['Verified', (d) => d.is_verified ? 'Yes' : 'No'], ['Profile complete', (d) => d.requirements_complete ? 'Yes' : 'No'], ['Profile percent', (d) => d.requirements_percent],
     ['Missing', (d) => (d.requirements_missing || []).join('; ')],
     ['Photo status', (d) => d.photo_status], ['Vehicle photo status', (d) => d.vehicle_photo_status], ['License photo status', (d) => d.license_photo_status],
@@ -1022,13 +1454,15 @@
 
   $('csv-passengers').addEventListener('click', () => downloadCsv('passengers', [
     ['Name', (p) => p.full_name], ['Email', (p) => p.email], ['Mobile', (p) => p.phone],
+    ['Email verified', (p) => p.email_verified === false ? 'No' : 'Yes'], ['Valid ID status', (p) => p.id_status], ['Type of ID', (p) => p.id_type],
+    ['Suspended until', (p) => p.suspended_until],
     ['Open reports by drivers', (p) => p.open_reports], ['Registered', (p) => p.created_at]
   ], passengerRows()));
 
   $('csv-bookings').addEventListener('click', () => downloadCsv('bookings', [
     ['Created', (b) => b.created_at], ['Passenger', (b) => b.passenger_name], ['Pickup', (b) => b.pickup_name],
     ['Destination', (b) => b.destination_name], ['Distance km', (b) => b.distance_km], ['Fare', (b) => b.fare],
-    ['Discounted', (b) => b.is_discounted ? 'Yes' : 'No'], ['Status', (b) => b.status],
+    ['Discounted', (b) => b.is_discounted ? 'Yes' : 'No'], ['Status', (b) => b.status], ['Cancelled by', (b) => cancelledBy(b)],
     ['Driver', (b) => b.driver_name], ['Body number', (b) => b.driver_body_number],
     ['Rating', (b) => b.rating], ['Satisfied', (b) => b.rating_satisfied === true ? 'Yes' : b.rating_satisfied === false ? 'No' : ''],
     ['Rating comment', (b) => b.rating_comment], ['Completed', (b) => b.completed_at]
@@ -1039,6 +1473,11 @@
     ['Against', (r) => r.reported_role], ['Name', (r) => r.reported_name], ['Body number', (r) => r.driver_body_number],
     ['Reason', (r) => r.reason], ['Details', (r) => r.details], ['Status', (r) => r.status]
   ], reportRows()));
+
+  $('csv-suspensions').addEventListener('click', () => downloadCsv('suspensions', [
+    ['Person', (x) => x.user_name], ['Role', (x) => x.role], ['Email', (x) => x.user_email], ['Why', (x) => x.reason],
+    ['From', (x) => x.starts_at], ['Until', (x) => x.ends_at], ['Status', (x) => x.status], ['Lifted', (x) => x.lifted_at]
+  ], suspensionRows()));
 
   $('csv-activity').addEventListener('click', () => downloadCsv('activity-log', [
     ['Time', (l) => l.created_at], ['Action', (l) => l.action], ['Detail', (l) => l.detail]
