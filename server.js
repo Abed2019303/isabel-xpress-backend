@@ -129,7 +129,10 @@ function verifyToken(token) {
 // Ids of accounts that were deleted. A login token lasts 30 days and would still pass the signature
 // check, so every request and socket that carries one of these ids is refused. The list is filled from
 // the database when the server starts (loadRevokedIds below), so a restart does not forget it.
+// A key is the role and the id ("passenger:23"), because in a database that numbers its accounts passenger 5 and driver 5
+// are different people: deleting one must not lock the other out.
 const revokedIds = new Set();
+const revokedKey = (role, id) => role + ':' + String(id);
 const DELETED_EMAIL_DOMAIN = 'deleted.invalid';
 
 function requireAuth(role) {
@@ -141,7 +144,7 @@ function requireAuth(role) {
         if (!payload || !['passenger', 'driver'].includes(payload.role)) {
             return res.status(401).json({ success: false, message: 'Please log in again.' });
         }
-        if (revokedIds.has(String(payload.sub))) {
+        if (revokedIds.has(revokedKey(payload.role, payload.sub))) {
             return res.status(401).json({ success: false, deleted: true, message: 'This account was deleted.' });
         }
         if (role && payload.role !== role) {
@@ -674,7 +677,8 @@ async function activeSuspension(userId, idKey) {
             .eq(column, value).is('lifted_at', null).gt('ends_at', nowIso)
             .order('ends_at', { ascending: false }).limit(1);
         if (error) {
-            if (isMissingSchema(error)) return null;
+            if (isIdTypeProblem(error)) console.error('SUSPENSION LOOKUP ERROR: the id column has the wrong type. Run supabase_batch9.sql again.', error.message);
+            if (needsSqlUpdate(error)) return null;
             throw new Error(error.message);
         }
         return data && data.length ? data[0] : null;
@@ -849,7 +853,7 @@ async function passengerMayBook(passengerId, fullName, res) {
     const prof = await loadPassengerProfile(passengerId);
     if (prof.error) {
         console.error('PASSENGER PROFILE ERROR:', prof.error.message);
-        const schema = isMissingSchema(prof.error);
+        const schema = needsSqlUpdate(prof.error);
         res.status(schema ? 503 : 500).json({ success: false, message: schema ? SCHEMA_MESSAGE_9 : 'Server error.' });
         return false;
     }
@@ -869,7 +873,7 @@ async function passengerMayBook(passengerId, fullName, res) {
 
 const passengerProfileFailure = (res, error) => {
     console.error('PASSENGER PROFILE ERROR:', error && error.message);
-    const schema = isMissingSchema(error);
+    const schema = needsSqlUpdate(error);
     res.status(schema ? 503 : 500).json({ success: false, message: schema ? SCHEMA_MESSAGE_9 : 'Server error.' });
 };
 
@@ -1041,6 +1045,11 @@ const schemaMessageFor = (error) =>
 
 // A missing column or table means that the SQL update was not run yet
 const isMissingSchema = (error) => !!error && ['42703', '42P01', 'PGRST204', 'PGRST205'].includes(String(error.code));
+// 22P02: the database refused an id because the column has the wrong type, for example a UUID column that must hold the
+// passenger id 23. That is what the first batch 9 SQL file did, and running the corrected supabase_batch9.sql fixes it.
+// The ids come from the login token, never from what a person types, so this is not a mistake of the person.
+const isIdTypeProblem = (error) => !!error && String(error.code) === '22P02';
+const needsSqlUpdate = (error) => isMissingSchema(error) || isIdTypeProblem(error);
 
 // null when the text is a real JPEG picture of a small size, otherwise 'big' or 'invalid'
 function jpegProblem(value) {
@@ -1195,9 +1204,19 @@ async function driverProfileAllows(driverId, res) {
     return true;
 }
 
-// Which of these drivers have a complete profile. The answer is kept for 20 seconds, so the passengers' map does not
-// ask the database every time. When the database cannot answer, nobody counts as complete (and nothing is kept).
-const completeCache = new Map();      // driver id -> { ok, until }
+// A Map that treats the id 5 and the text "5" as the same key (an id is a number in some databases, text in others,
+// and the id in a web address is always text)
+class IdMap extends Map {
+    get(key) { return super.get(String(key)); }
+    set(key, value) { return super.set(String(key), value); }
+    has(key) { return super.has(String(key)); }
+    delete(key) { return super.delete(String(key)); }
+}
+
+// Which of these drivers have a complete profile. The answer is a Set of ids as text: ask it with .has(String(id)).
+// It is kept for 20 seconds, so the passengers' map does not ask the database every time.
+// When the database cannot answer, nobody counts as complete (and nothing is kept).
+const completeCache = new IdMap();    // driver id -> { ok, until }
 const forgetRequirements = (driverId) => completeCache.delete(String(driverId));
 
 async function completeProfileIds(ids) {
@@ -1206,7 +1225,7 @@ async function completeProfileIds(ids) {
     const ask = [];
     for (const id of ids) {
         const kept = completeCache.get(id);
-        if (kept && kept.until > now) { if (kept.ok) result.add(id); }
+        if (kept && kept.until > now) { if (kept.ok) result.add(String(id)); }
         else ask.push(id);
     }
     if (ask.length === 0) return result;
@@ -1222,7 +1241,7 @@ async function completeProfileIds(ids) {
     for (const row of rows || []) {
         const ok = driverRequirements(row, docMap[row.id]).complete;
         completeCache.set(row.id, { ok, until: now + 20 * 1000 });
-        if (ok) result.add(row.id);
+        if (ok) result.add(String(row.id));
     }
     return result;
 }
@@ -1654,7 +1673,7 @@ app.get('/available-drivers', requireAuth(), async (req, res) => {
 
         const now = Date.now();
         const allowed = await completeProfileIds((data || []).map((d) => d.id));
-        const drivers = (data || []).filter((d) => allowed.has(d.id)).map((d) => ({
+        const drivers = (data || []).filter((d) => allowed.has(String(d.id))).map((d) => ({
             ...d,
             location_age_seconds: d.location_updated_at
                 ? Math.round((now - new Date(d.location_updated_at).getTime()) / 1000)
@@ -2537,6 +2556,8 @@ app.get('/announcements/latest', requireAuth(), async (req, res) => {
 // Deleting an account: the user asks, the administrator reviews, the user gets a notice
 // ---------------------------------------------------------------------------
 const isUuid = (s) => /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i.test(String(s || ''));
+// The id of a passenger or a driver: a UUID, or a whole number (some databases number the accounts 1, 2, 3 ... 23)
+const isAccountId = (s) => isUuid(s) || /^[1-9][0-9]{0,17}$/.test(String(s === undefined || s === null ? '' : s));
 const REQUEST_FIELDS = 'id, status, reason, admin_note, created_at, decided_at, seen_by_user';
 
 // A passenger with a waiting or running booking, or a driver on a trip, cannot leave in the middle of it
@@ -2609,7 +2630,7 @@ async function eraseAccount(role, id) {
     }
 
     // Old login tokens and open connections stop working right away
-    revokedIds.add(String(id));
+    revokedIds.add(revokedKey(role, id));
     if (role === 'driver') {
         const socketId = driverSockets.get(id);
         driverSockets.delete(id);
@@ -2627,12 +2648,12 @@ async function eraseAccount(role, id) {
 async function loadRevokedIds() {
     try {
         const { data, error } = await supabase
-            .from('deletion_requests').select('user_id').eq('status', 'APPROVED').limit(5000);
+            .from('deletion_requests').select('user_id, role').eq('status', 'APPROVED').limit(5000);
         if (error) {
             console.error('LOAD DELETED ACCOUNTS ERROR (did you run supabase_batch5.sql?):', error.message);
             return;
         }
-        for (const r of data || []) revokedIds.add(String(r.user_id));
+        for (const r of data || []) revokedIds.add(revokedKey(r.role, r.user_id));
         console.log('Deleted accounts loaded:', revokedIds.size);
     } catch (err) {
         console.error('LOAD DELETED ACCOUNTS CRASH:', err.message);
@@ -3354,7 +3375,7 @@ app.delete('/admin/api/drivers/:id', requireAdmin, async (req, res) => {
         await supabase.from('driver_documents').delete().eq('driver_id', req.params.id);
         forgetRequirements(req.params.id);
         driverSockets.delete(req.params.id);
-        revokedIds.add(String(req.params.id));
+        revokedIds.add(revokedKey('driver', req.params.id));
         io.emit('driver_offline', { driverId: req.params.id });
         logAdmin('DRIVER_DELETED', req.params.id);
         res.status(200).json({ success: true, message: 'Driver deleted' });
@@ -3455,7 +3476,7 @@ app.delete('/admin/api/passengers/:id', requireAdmin, async (req, res) => {
         }
         if (!data || data.length === 0) return res.status(404).json({ success: false, message: 'Passenger not found.' });
         await supabase.from('passenger_profiles').delete().eq('passenger_id', req.params.id);
-        revokedIds.add(String(req.params.id));
+        revokedIds.add(revokedKey('passenger', req.params.id));
         logAdmin('PASSENGER_DELETED', req.params.id);
         res.status(200).json({ success: true, message: 'Passenger deleted' });
     } catch (err) {
@@ -3740,7 +3761,7 @@ app.post('/admin/api/suspensions', requireAdmin, async (req, res) => {
         const role = req.body.role === 'driver' ? 'driver' : req.body.role === 'passenger' ? 'passenger' : '';
         const days = Number(req.body.days);
         const reason = cleanText(req.body.reason, 120);
-        if (!role || !isUuid(req.body.user_id)) return res.status(400).json({ success: false, message: 'Choose the account to suspend.' });
+        if (!role || !isAccountId(req.body.user_id)) return res.status(400).json({ success: false, message: 'Choose the account to suspend.' });
         if (typeof req.body.days === 'boolean' || !Number.isInteger(days) || days < 1 || days > 365) {
             return res.status(400).json({ success: false, message: 'Days must be a whole number from 1 to 365.' });
         }
@@ -4131,7 +4152,7 @@ app.get('/admin/api/support/threads', requireAdmin, async (req, res) => {
 
 app.get('/admin/api/support/thread/:userId', requireAdmin, async (req, res) => {
     try {
-        if (!isUuid(req.params.userId)) return res.status(404).json({ success: false, message: 'Conversation not found.' });
+        if (!isAccountId(req.params.userId)) return res.status(404).json({ success: false, message: 'Conversation not found.' });
 
         const { data, error } = await supabase
             .from('support_messages').select('id, role, user_name, sender, message, created_at')
@@ -4152,7 +4173,7 @@ app.get('/admin/api/support/thread/:userId', requireAdmin, async (req, res) => {
 app.post('/admin/api/support/thread/:userId/reply', requireAdmin, async (req, res) => {
     try {
         const userId = req.params.userId;
-        if (!isUuid(userId)) return res.status(404).json({ success: false, message: 'Conversation not found.' });
+        if (!isAccountId(userId)) return res.status(404).json({ success: false, message: 'Conversation not found.' });
 
         const message = cleanText(req.body.message, 500);
         if (!message) return res.status(400).json({ success: false, message: 'Type a reply first.' });
@@ -4289,14 +4310,14 @@ setInterval(async () => {
 // ---------------------------------------------------------------------------
 // Sockets (every connection must carry a valid token)
 // ---------------------------------------------------------------------------
-const driverSockets = new Map();
+const driverSockets = new IdMap();
 const lastLocationWrite = new Map();
 
 io.use((socket, next) => {
     const token = socket.handshake.auth && socket.handshake.auth.token;
     const payload = verifyToken(token);
     if (!payload || !['passenger', 'driver'].includes(payload.role)) return next(new Error('unauthorized'));
-    if (revokedIds.has(String(payload.sub))) return next(new Error('unauthorized'));
+    if (revokedIds.has(revokedKey(payload.role, payload.sub))) return next(new Error('unauthorized'));
     socket.data.auth = payload;
     socket.data.bookingRooms = new Set();
     next();
